@@ -1,6 +1,7 @@
 # noita法杖模拟器
 
 > 基于中文 Noita Wiki 施法理论的本地离线法杖 / 预载逻辑模拟器。
+> 在线版：<https://noita-wand-simulator.pages.dev/> · GitHub：<https://github.com/Asject/noita-wand-simulator>
 > 数据与法杖库注释快照日期：2026-12-21。法杖库包含 **10 套精讲配方 + 417 条自动整理的 Wiki 公式**。无网络依赖，直接双击运行。
 
 ![主界面预览：左上含 DPS 估算](preview.png)
@@ -11,9 +12,16 @@
 
 ## 启动
 
-- **推荐**：双击本文件夹中的 **`启动.bat`**；它会在默认浏览器中打开 `index.html`。
+- **在线版**：<https://noita-wand-simulator.pages.dev/>（Cloudflare Pages）。
+- **本地离线推荐**：双击本文件夹中的 **`启动.bat`**；它会在默认浏览器中打开 `index.html`。
 - 也可以直接双击 `index.html`。
 - 建议使用 Chrome / Edge 等现代浏览器；窗口建议 1600×900 以上。
+
+## 在线部署
+
+- 线上站点：<https://noita-wand-simulator.pages.dev/>（Cloudflare Pages 项目 `noita-wand-simulator`）。
+- GitHub 仓库：<https://github.com/Asject/noita-wand-simulator>。
+- 首版通过 Cloudflare Pages 的 **Direct Upload** 部署，线上只包含运行所需的 `index.html`、`styles.css`、`app.js`、`simulator.js`、`dps.js`、`data/` 和 `assets/`。推送到 GitHub 不会自动触发 Cloudflare 重新部署；如需自动发布，需要在 Cloudflare 中将仓库连接为 Git 源，或配置带 Cloudflare API Token 的 CI。
 
 ## 功能
 
