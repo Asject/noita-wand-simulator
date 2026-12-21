@@ -397,7 +397,16 @@ img { -webkit-user-drag: none; }
   appearance: none;
   margin: 0;
 }
-.flow-seed input::-webkit-inner-spin-button { opacity: 0.35; }
+.flow-seed input[type="number"] {
+  -moz-appearance: textfield;
+  appearance: textfield;
+}
+.flow-seed input::-webkit-inner-spin-button,
+.flow-seed input::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  appearance: none;
+  margin: 0;
+}
 .unit { color: var(--dim); font-family: var(--mono); font-size: 9px; flex: 0 0 auto; }
 .field.readonly { justify-content: space-between; }
 .infinity-value { color: var(--gold); font-family: var(--mono); font-size: 14px; line-height: 1; display: flex; align-items: baseline; gap: 5px; }
