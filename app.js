@@ -1,0 +1,2848 @@
+/* ============================================================
+   Noita 法杖模拟器 - UI / interaction
+   ============================================================ */
+(function () {
+  "use strict";
+
+  var Sim = window.NoitaSimulator;
+  if (!Sim || !window.NOITA_SPELL_DATA) {
+    document.body.innerHTML = '<div style="padding:40px;color:#ffb0b0;font-family:sans-serif">法术数据加载失败，请确认 data/spells-data.js 与 simulator.js 位于应用目录中。</div>';
+    return;
+  }
+  Sim.init(window.NOITA_SPELL_DATA);
+
+  var SPELLS = Sim.getSpells();
+  var SPELL_BY_ID = {};
+  SPELLS.forEach(function (s) { SPELL_BY_ID[s.id] = s; });
+
+  var TYPE_ORDER = ["投射物", "静态投射物", "投射修正", "多重释放", "材料", "其他", "实用", "被动"];
+  var TYPE_CLASS = {
+    "投射物": "t-projectile",
+    "静态投射物": "t-static",
+    "投射修正": "t-modifier",
+    "多重释放": "t-multicast",
+    "材料": "t-material",
+    "其他": "t-other",
+    "实用": "t-utility",
+    "被动": "t-passive"
+  };
+  var TRIGGER_LABEL = {
+    hit: "触发",
+    timer: "定时",
+    expiration: "失效",
+    delayed: "延迟",
+    stored: "储存"
+  };
+  var COPY_LABEL = {
+    alpha: "阿尔法", gamma: "伽马", tau: "陶", mu: "缪", phi: "斐",
+    sigma: "西格玛", omega: "欧米伽", zeta: "泽塔", duplicate: "法术复制",
+    draw_random: "复制随机法术", draw_3_random: "复制三个随机法术", draw_random_x3: "复制随机法术三次"
+  };
+  var WAND_SKINS = ["wand1.png", "wand0821.png", "wand_kantele.png", "wand2.png", "wand3.png", "wand4.png", "wand7.png", "wand9.png"];
+  var WAND_CURATED = Array.isArray(window.NOITA_WAND_LIBRARY) ? window.NOITA_WAND_LIBRARY : [];
+  var WAND_FORMULAS = Array.isArray(window.NOITA_WAND_FORMULAS) ? window.NOITA_WAND_FORMULAS : [];
+  var WAND_BUILDS = WAND_CURATED.concat(WAND_FORMULAS);
+  var WAND_BUILD_BY_ID = {};
+  WAND_BUILDS.forEach(function (b) { WAND_BUILD_BY_ID[b.id] = b; });
+  var WAND_CATEGORY_CLASS = {
+    "输出": "cat-output",
+    "高伤": "cat-highdamage",
+    "机动": "cat-mobility",
+    "传送": "cat-teleport",
+    "跃迁": "cat-warp",
+    "生存": "cat-survival",
+    "功能": "cat-utility",
+    "机制": "cat-mechanism",
+    "终局": "cat-endgame"
+  };
+  var WAND_CATEGORY_ORDER = ["输出", "高伤", "机动", "传送", "跃迁", "生存", "功能", "机制", "终局"];
+
+  var DEMO = {
+    name: "示例法杖",
+    shuffle: false,
+    spellsPerCast: 1,
+    castDelay: 0.17,
+    rechargeTime: 0.33,
+    manaMax: 80,
+    manaCharge: 25,
+    spread: 0,
+    deck: ["LIGHT_BULLET_TRIGGER", "DAMAGE", "BURST_2", "LIGHT_BULLET", "LIGHT_BULLET", "LIGHT_BULLET"],
+    alwaysCast: ["MANA_REDUCE", null, null, null]
+  };
+
+  var state = {
+    wand: {
+      name: DEMO.name,
+      shuffle: DEMO.shuffle,
+      spellsPerCast: DEMO.spellsPerCast,
+      castDelay: DEMO.castDelay,
+      rechargeTime: DEMO.rechargeTime,
+      manaMax: DEMO.manaMax,
+      manaCharge: DEMO.manaCharge,
+      spread: DEMO.spread
+    },
+    deck: [],
+    alwaysCast: DEMO.alwaysCast.slice(),
+    seed: 1337,
+    skinIndex: 0,
+    activeType: "全部",
+    search: "",
+    simulation: null,
+    dps: null,
+    view: { scale: 1, x: 0, y: 0 },
+    autoFit: true,
+    showNames: false,
+    drag: null,
+    modalSpellId: null,
+    modalSource: null,
+    flowBounds: null,
+    nodeByNid: {},
+    hoverNid: null,
+    updateTimer: null,
+    nextUid: 1,
+    libraryCards: [],
+    tabs: {},
+    useOverrides: {},
+    multiSelection: { source: null, ids: [] },
+    spellClipboard: [],
+    wandbook: {
+      open: false,
+      selectedId: null,
+      category: "全部",
+      sourcePage: "全部",
+      query: "",
+      loadedAny: false,
+      undoStack: []
+    }
+  };
+
+  var el = {};
+  var toastTimer = null;
+
+  function $(id) { return document.getElementById(id); }
+  function typeClass(type) { return TYPE_CLASS[type] || "t-projectile"; }
+  function esc(s) {
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+  }
+  function clamp(v, min, max) { return Math.min(max, Math.max(min, v)); }
+  function fmtNum(v, digits) {
+    if (typeof v !== "number" || !isFinite(v)) return "—";
+    var d = digits == null ? 1 : digits;
+    var s = v.toFixed(d);
+    s = s.replace(/\.0+$/, "").replace(/(\.\d*?)0+$/, "$1");
+    return s;
+  }
+  function fmtDpsNumber(v) {
+    if (typeof v !== "number" || !isFinite(v)) return "—";
+    var a = Math.abs(v);
+    if (a >= 1e12) return fmtNum(v / 1e12, 2) + "万亿";
+    if (a >= 1e8) return fmtNum(v / 1e8, 2) + "亿";
+    if (a >= 1e4) return fmtNum(v / 1e4, 2) + "万";
+    if (a >= 100) return fmtNum(v, 1);
+    return fmtNum(v, 2);
+  }
+  function fmtSecFromSeconds(sec, digits) {
+    return fmtNum(sec, digits == null ? 2 : digits) + "s";
+  }
+  function fmtSecFromFrames(frames, digits) {
+    if (frames == null) return "—";
+    return fmtNum(frames / 60, digits == null ? 2 : digits) + "s";
+  }
+  function fmtDeg(v) {
+    return fmtNum(v, 2) + "°";
+  }
+  function framesFromSeconds(sec) {
+    return Math.round((Number(sec) || 0) * 60);
+  }
+  function allSpellCount() { return SPELLS.length; }
+  function getSpell(id) { return SPELL_BY_ID[id] || null; }
+  function deckIds() { return state.deck.map(function (c) { return c.id; }); }
+  function alwaysIds() { return state.alwaysCast.filter(Boolean); }
+  function initDemoDeck() {
+    state.deck = DEMO.deck.map(function (id) {
+      return { uid: state.nextUid++, id: id };
+    });
+  }
+
+  // ---------------- spell uses overrides ----------------
+  function usesOverridden(id) {
+    return Object.prototype.hasOwnProperty.call(state.useOverrides, id);
+  }
+
+  function cloneUseOverrides(src) {
+    var out = {};
+    Object.keys(src || {}).forEach(function (k) { out[k] = src[k]; });
+    return out;
+  }
+
+  function effectiveUses(spell) {
+    if (!spell) return null;
+    if (usesOverridden(spell.id)) return state.useOverrides[spell.id];
+    return (typeof spell.uses === "number") ? spell.uses : null;
+  }
+
+  function canInfiniteUses(spell) {
+    return !!spell && typeof spell.uses === "number" && !spell.neverUnlimited;
+  }
+
+  function useBadgeInfo(spell) {
+    if (!spell) return { show: false, text: "", title: "", overridden: false };
+    var over = usesOverridden(spell.id);
+    var eff = effectiveUses(spell);
+    if (eff === null) {
+      if (typeof spell.uses === "number") {
+        return { show: true, text: "∞", title: "使用次数：∞（已修改，作用于所有同名法术）", overridden: true };
+      }
+      return { show: false, text: "", title: "", overridden: false };
+    }
+    return {
+      show: true,
+      text: "×" + eff,
+      title: "使用次数：" + eff + (over ? "（已修改）" : "") + " / 上限 " + spell.uses,
+      overridden: over
+    };
+  }
+
+  function useCountText(spell) {
+    var over = usesOverridden(spell.id);
+    var eff = effectiveUses(spell);
+    if (eff === null) return (typeof spell.uses === "number") ? "∞（已修改）" : "∞";
+    return String(eff) + (over ? "（已修改）" : "");
+  }
+
+  function useHintsHtml(spell, source) {
+    if (!spell || typeof spell.uses !== "number") {
+      return "这个法术天生无限次使用，不需要设置次数。";
+    }
+    var eligible = canInfiniteUses(spell);
+    var over = usesOverridden(spell.id);
+    var eff = effectiveUses(spell);
+    var inf = eff === null;
+    var hints = [];
+    hints.push(over
+      ? ("当前：已修改为 " + (inf ? "∞" : eff) + "（作用于所有同名法术）")
+      : ("当前：默认值 " + spell.uses));
+    if (eligible) hints.push("∞ 表示模拟“无限法术”天赋生效：设为 ∞ 后，每次使用不再消耗次数。");
+    else hints.push("该法术不受“无限法术”天赋影响，只能设置 0–" + spell.uses + "，不能设为 ∞。");
+    if (eff === 0) hints.push("0 次：从牌库抽到时按无效抽取处理（跳过且不消耗抽取数）。");
+    if (source && source.source === "always") hints.push("始终施放不消耗使用次数；此设置主要影响同名法术从牌库抽出时。");
+    else hints.push("修改会立即重算本轮，并同步到填充槽、始终施放和法术库中的同名法术。");
+    return hints.map(function (h) { return esc(h); }).join("<br>");
+  }
+
+  function useEditorHtml(spell, source) {
+    var finite = typeof spell.uses === "number";
+    var over = usesOverridden(spell.id);
+    var eff = effectiveUses(spell);
+    var inf = finite && eff === null;
+    var eligible = canInfiniteUses(spell);
+    var html = '<div class="use-editor">';
+    html += '<div class="use-editor-head"><span>使用次数调整</span><span>' +
+      (finite ? "上限 " + spell.uses : "天生无限") + ' · 作用于所有同名法术</span></div>';
+    if (!finite) {
+      html += '<div class="use-note">这个法术天生无限次使用，不需要设置次数。</div>';
+    } else {
+      var lastFinite = inf ? spell.uses : eff;
+      html += '<div class="use-editor-row">' +
+        '<span class="use-label">剩余次数</span>' +
+        '<input type="text" class="use-input" id="spell-use-input" inputmode="numeric" maxlength="4" autocomplete="off" value="' +
+        esc(inf ? "∞" : String(eff)) + '" data-last-finite="' + esc(String(lastFinite)) + '"' +
+        (inf ? " disabled" : "") + ' aria-label="使用次数">' +
+        '<span class="use-max">/ 上限 ' + spell.uses + '</span>' +
+        (eligible
+          ? '<label class="use-inf-toggle" title="只能对可被无限法术天赋影响的法术使用"><input type="checkbox" id="spell-use-infinite"' + (inf ? " checked" : "") + '><span>∞ 无限</span></label>'
+          : '<span class="use-unlimited-note">不受无限法术影响</span>') +
+        '<button type="button" class="btn tiny ghost" id="spell-use-reset"' + (over ? "" : " disabled") + '>恢复默认</button>' +
+        '</div>';
+      html += '<div class="use-note" id="spell-use-hint">' + useHintsHtml(spell, source) + '</div>';
+    }
+    html += '</div>';
+    return html;
+  }
+
+  function applyUseOverride(spellId, value) {
+    var spell = getSpell(spellId);
+    if (!spell || typeof spell.uses !== "number") return false;
+    if (value === null) {
+      if (spell.neverUnlimited) return false;
+      state.useOverrides[spellId] = null;
+      return true;
+    }
+    var n = Math.round(Number(value));
+    if (!isFinite(n)) return false;
+    n = clamp(n, 0, spell.uses);
+    if (n === spell.uses) delete state.useOverrides[spellId];
+    else state.useOverrides[spellId] = n;
+    return true;
+  }
+
+  function updateUseBadgeElement(badge, spell) {
+    if (!badge || !spell) return;
+    var info = useBadgeInfo(spell);
+    badge.classList.toggle("hidden", !info.show);
+    badge.classList.toggle("overridden", !!info.overridden);
+    if (info.show) {
+      badge.textContent = info.text;
+      badge.title = info.title;
+    } else {
+      badge.textContent = "";
+      badge.removeAttribute("title");
+    }
+  }
+
+  function refreshLibraryUses(spellId) {
+    (state.libraryCards || []).forEach(function (card) {
+      if (spellId && card.dataset.id !== spellId) return;
+      var spell = getSpell(card.dataset.id);
+      if (!spell) return;
+      updateUseBadgeElement(card.querySelector(".spell-card-uses"), spell);
+    });
+  }
+
+  function updateUseModalUI(spell, opts) {
+    opts = opts || {};
+    if (!spell) return;
+    var detail = document.getElementById("spell-detail-uses");
+    if (detail) detail.textContent = useCountText(spell);
+    if (typeof spell.uses !== "number") return;
+    var input = document.getElementById("spell-use-input");
+    if (!input) return;
+    var eff = effectiveUses(spell);
+    var inf = eff === null;
+    var over = usesOverridden(spell.id);
+    if (!opts.preserveInput) {
+      input.disabled = inf;
+      input.value = inf ? "∞" : String(eff);
+      if (!inf) input.dataset.lastFinite = String(eff);
+    } else {
+      input.disabled = inf;
+    }
+    var cb = document.getElementById("spell-use-infinite");
+    if (cb) cb.checked = inf;
+    var reset = document.getElementById("spell-use-reset");
+    if (reset) reset.disabled = !over;
+    var hint = document.getElementById("spell-use-hint");
+    if (hint) hint.innerHTML = useHintsHtml(spell, state.modalSource);
+  }
+
+  function syncUseDisplays(spellId, opts) {
+    var spell = getSpell(spellId);
+    if (!spell) return;
+    renderDeckAndAlways();
+    refreshLibraryUses(spellId);
+    scheduleUpdate();
+    if (el.modalBackdrop && !el.modalBackdrop.classList.contains("hidden") && state.modalSpellId === spellId) {
+      updateUseModalUI(spell, opts || {});
+    }
+  }
+
+  function handleUseNumericInput(input) {
+    var spell = getSpell(state.modalSpellId);
+    if (!spell || typeof spell.uses !== "number") return;
+    var raw = String(input.value || "").trim();
+    if (!/^\d+$/.test(raw)) return;
+    var n = Number(raw);
+    if (!isFinite(n)) return;
+    if (n > spell.uses) {
+      n = spell.uses;
+      input.value = String(n);
+    }
+    input.dataset.lastFinite = String(n);
+    if (applyUseOverride(spell.id, n)) syncUseDisplays(spell.id, { preserveInput: true });
+  }
+
+  function normalizeUseInput(input) {
+    var spell = getSpell(state.modalSpellId);
+    if (!spell || typeof spell.uses !== "number") return;
+    var eff = effectiveUses(spell);
+    if (eff === null) {
+      input.value = "∞";
+      input.disabled = true;
+      return;
+    }
+    input.value = String(eff);
+    input.disabled = false;
+    input.dataset.lastFinite = String(eff);
+  }
+
+  function handleUseInfinityChange(checkbox) {
+    var spell = getSpell(state.modalSpellId);
+    if (!spell || typeof spell.uses !== "number") return;
+    if (!canInfiniteUses(spell)) { checkbox.checked = false; return; }
+    var input = document.getElementById("spell-use-input");
+    if (checkbox.checked) {
+      if (input) {
+        var raw = String(input.value || "").trim();
+        if (/^\d+$/.test(raw)) {
+          input.dataset.lastFinite = String(clamp(Number(raw), 0, spell.uses));
+        } else if (!input.dataset.lastFinite) {
+          input.dataset.lastFinite = String(spell.uses);
+        }
+      }
+      applyUseOverride(spell.id, null);
+    } else {
+      var v = input ? Number(input.dataset.lastFinite) : spell.uses;
+      if (!isFinite(v)) v = spell.uses;
+      v = clamp(Math.round(v), 0, spell.uses);
+      if (input) input.dataset.lastFinite = String(v);
+      applyUseOverride(spell.id, v);
+    }
+    syncUseDisplays(spell.id, {});
+  }
+
+  function bindUseEditor() {
+    el.modalBody.addEventListener("input", function (e) {
+      if (e.target && e.target.id === "spell-use-input") handleUseNumericInput(e.target);
+    });
+    el.modalBody.addEventListener("change", function (e) {
+      if (!e.target) return;
+      if (e.target.id === "spell-use-input") normalizeUseInput(e.target);
+      else if (e.target.id === "spell-use-infinite") handleUseInfinityChange(e.target);
+    });
+    el.modalBody.addEventListener("click", function (e) {
+      if (!e.target || e.target.id !== "spell-use-reset") return;
+      var spell = getSpell(state.modalSpellId);
+      if (!spell || typeof spell.uses !== "number") return;
+      delete state.useOverrides[spell.id];
+      syncUseDisplays(spell.id, {});
+    });
+    el.modalBody.addEventListener("keydown", function (e) {
+      if (e.key === "Enter" && e.target && e.target.id === "spell-use-input") {
+        e.preventDefault();
+        e.target.blur();
+      }
+    });
+  }
+
+  // ---------------- multi-selection & spell clipboard ----------------
+  function clearMultiSelection() {
+    var sel = state.multiSelection;
+    if (!sel || (!sel.source && !sel.ids.length)) return;
+    state.multiSelection = { source: null, ids: [] };
+    updateMultiSelectionUI();
+  }
+
+  function pruneMultiSelection() {
+    var sel = state.multiSelection;
+    if (!sel || !sel.source) return;
+    if (sel.source === "library") {
+      var present = {};
+      (state.libraryCards || []).forEach(function (card) { present[card.dataset.id] = true; });
+      sel.ids = sel.ids.filter(function (id) { return !!present[id]; });
+    } else if (sel.source === "deck") {
+      var uids = {};
+      state.deck.forEach(function (card) { uids[card.uid] = true; });
+      sel.ids = sel.ids.filter(function (uid) { return !!uids[uid]; });
+    } else {
+      sel.source = null;
+      sel.ids = [];
+      return;
+    }
+    if (!sel.ids.length) sel.source = null;
+  }
+
+  function refreshSelectionPills() {
+    var sel = state.multiSelection;
+    if (el.libraryCountPill) {
+      var libBase = el.libraryCountPill.dataset.baseText;
+      if (libBase == null) libBase = el.libraryCountPill.textContent || "";
+      el.libraryCountPill.textContent = libBase +
+        (sel.source === "library" && sel.ids.length ? " · 已选 " + sel.ids.length : "");
+    }
+    if (el.deckCountPill) {
+      var deckBase = el.deckCountPill.dataset.baseText;
+      if (deckBase == null) deckBase = el.deckCountPill.textContent || "";
+      el.deckCountPill.textContent = deckBase +
+        (sel.source === "deck" && sel.ids.length ? " · 已选 " + sel.ids.length : "");
+    }
+  }
+
+  function updateMultiSelectionUI() {
+    pruneMultiSelection();
+    var sel = state.multiSelection;
+    var libSet = {};
+    var deckSet = {};
+    if (sel.source === "library") {
+      sel.ids.forEach(function (id) { libSet[id] = true; });
+    } else if (sel.source === "deck") {
+      sel.ids.forEach(function (uid) { deckSet[uid] = true; });
+    }
+    (state.libraryCards || []).forEach(function (card) {
+      card.classList.toggle("multi-selected", !!libSet[card.dataset.id]);
+    });
+    Array.prototype.forEach.call(document.querySelectorAll("#deck-slots .deck-slot"), function (slot) {
+      var card = state.deck[Number(slot.dataset.index)];
+      slot.classList.toggle("multi-selected", !!(card && deckSet[card.uid]));
+    });
+    refreshSelectionPills();
+  }
+
+  function selectSingleSpell(source, key) {
+    state.multiSelection = { source: source, ids: [key] };
+    updateMultiSelectionUI();
+  }
+
+  function toggleMultiSelection(source, key) {
+    var sel = state.multiSelection;
+    if (sel.source !== source) {
+      state.multiSelection = { source: source, ids: [key] };
+    } else {
+      var i = sel.ids.indexOf(key);
+      if (i >= 0) sel.ids.splice(i, 1);
+      else sel.ids.push(key);
+      if (!sel.ids.length) sel.source = null;
+    }
+    updateMultiSelectionUI();
+  }
+
+  function selectionSpellIds() {
+    var sel = state.multiSelection;
+    if (!sel || !sel.source || !sel.ids.length) return [];
+    if (sel.source === "library") {
+      var wanted = {};
+      sel.ids.forEach(function (id) { wanted[id] = true; });
+      return (state.libraryCards || []).filter(function (card) {
+        return !!wanted[card.dataset.id];
+      }).map(function (card) { return card.dataset.id; });
+    }
+    if (sel.source === "deck") {
+      var wantedUids = {};
+      sel.ids.forEach(function (uid) { wantedUids[uid] = true; });
+      return state.deck.filter(function (card) {
+        return !!wantedUids[card.uid];
+      }).map(function (card) { return card.id; });
+    }
+    return [];
+  }
+
+  function copyMultiSelection() {
+    var ids = selectionSpellIds();
+    if (!ids.length) return false;
+    state.spellClipboard = ids.slice();
+    showToast("已复制 " + ids.length + " 个法术（Ctrl+V 粘贴到法杖）");
+    return true;
+  }
+
+  function pasteSpellClipboard() {
+    var ids = (state.spellClipboard || []).filter(function (id) { return !!getSpell(id); });
+    if (!ids.length) return false;
+    var newCards = ids.map(function (id) {
+      return { uid: state.nextUid++, id: id };
+    });
+    Array.prototype.push.apply(state.deck, newCards);
+    state.multiSelection = { source: "deck", ids: newCards.map(function (card) { return card.uid; }) };
+    renderDeck();
+    if (el.deckScroll) el.deckScroll.scrollLeft = el.deckScroll.scrollWidth;
+    scheduleUpdate();
+    showToast("已粘贴 " + newCards.length + " 个法术到法杖");
+    return true;
+  }
+
+  function deleteSelectedSpells() {
+    var sel = state.multiSelection;
+    if (!sel || !sel.source || !sel.ids.length) return false;
+    if (sel.source === "library") {
+      showToast("法术库是资料库，不能删除（请选中填充槽中的法术）");
+      return true;
+    }
+    if (sel.source !== "deck") return false;
+    var wanted = {};
+    sel.ids.forEach(function (uid) { wanted[uid] = true; });
+    var before = state.deck.length;
+    state.deck = state.deck.filter(function (card) { return !wanted[card.uid]; });
+    var removed = before - state.deck.length;
+    if (!removed) {
+      clearMultiSelection();
+      return false;
+    }
+    state.multiSelection = { source: null, ids: [] };
+    renderDeck();
+    scheduleUpdate();
+    showToast("已删除 " + removed + " 个法术");
+    return true;
+  }
+
+  function handleSpellDeleteShortcut(e) {
+    if (e.key !== "Delete") return;
+    if (e.ctrlKey || e.metaKey || e.altKey || e.repeat) return;
+    if (isEditableTarget(e.target) || isEditableTarget(document.activeElement)) return;
+    if (state.wandbook.open) return;
+    if (el.modalBackdrop && !el.modalBackdrop.classList.contains("hidden")) return;
+    if (!state.multiSelection.source) return;
+    if (deleteSelectedSpells()) e.preventDefault();
+  }
+
+  function isEditableTarget(target) {
+    if (!target) return false;
+    var tag = String(target.tagName || "").toUpperCase();
+    return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || !!target.isContentEditable;
+  }
+
+  function handleSpellClipboardShortcut(e) {
+    if (!(e.ctrlKey || e.metaKey) || e.altKey || e.repeat) return;
+    var key = (e.key || "").toLowerCase();
+    if (key !== "c" && key !== "v") return;
+    if (isEditableTarget(e.target) || isEditableTarget(document.activeElement)) return;
+    if (state.wandbook.open) return;
+    if (el.modalBackdrop && !el.modalBackdrop.classList.contains("hidden")) return;
+    if (key === "c") {
+      if (copyMultiSelection()) e.preventDefault();
+    } else if (pasteSpellClipboard()) {
+      e.preventDefault();
+    }
+  }
+
+  function showToast(message) {
+    if (!el.toast) return;
+    el.toast.textContent = message;
+    el.toast.classList.remove("hidden");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { el.toast.classList.add("hidden"); }, 1900);
+  }
+
+  function scheduleUpdate() {
+    if (state.updateTimer) return;
+    state.updateTimer = setTimeout(function () {
+      state.updateTimer = null;
+      refreshSimulation();
+    }, 28);
+  }
+
+  function updateNow() {
+    if (state.updateTimer) { clearTimeout(state.updateTimer); state.updateTimer = null; }
+    refreshSimulation();
+  }
+
+  // ---------------- base panel ----------------
+  function syncInputsFromState() {
+    el.wandName.value = state.wand.name;
+    el.wandShuffle.checked = !!state.wand.shuffle;
+    el.wandSpellsPerCast.value = state.wand.spellsPerCast;
+    el.wandCastDelay.value = state.wand.castDelay;
+    el.wandRecharge.value = state.wand.rechargeTime;
+    el.wandManaMax.value = state.wand.manaMax;
+    el.wandManaCharge.value = state.wand.manaCharge;
+    el.wandSpread.value = state.wand.spread;
+    el.wandImage.src = "assets/wands/" + WAND_SKINS[state.skinIndex];
+    el.brandImage.src = "assets/wands/" + WAND_SKINS[state.skinIndex];
+    updateDeckFooter();
+  }
+
+  function bindBaseInputs() {
+    el.wandName.addEventListener("input", function () {
+      state.wand.name = el.wandName.value.trim().slice(0, 32) || "法杖";
+      scheduleUpdate();
+    });
+    el.wandShuffle.addEventListener("change", function () {
+      state.wand.shuffle = el.wandShuffle.checked;
+      updateDeckFooter();
+      scheduleUpdate();
+    });
+    bindNumber(el.wandSpellsPerCast, "spellsPerCast", { integer: true, min: 1, max: 26 });
+    bindNumber(el.wandCastDelay, "castDelay", { min: -99, max: 99 });
+    bindNumber(el.wandRecharge, "rechargeTime", { min: -99, max: 99 });
+    bindNumber(el.wandManaMax, "manaMax", { integer: true, min: 0, max: 999999 });
+    bindNumber(el.wandManaCharge, "manaCharge", { integer: true, min: 0, max: 999999 });
+    bindNumber(el.wandSpread, "spread", { min: -180, max: 180 });
+    el.btnSkin.addEventListener("click", function (event) {
+      event.stopPropagation();
+      cycleSkin();
+    });
+    el.wandSpriteWrap.addEventListener("click", cycleSkin);
+  }
+
+  function bindDpsPanel() {
+    if (el.btnDpsDetail) el.btnDpsDetail.addEventListener("click", openDpsModal);
+  }
+
+  function bindNumber(input, key, opts) {
+    input.addEventListener("input", function () {
+      var raw = input.value.trim();
+      if (raw === "" || raw === "-" || raw === "." || raw === "-.") return;
+      var v = Number(raw);
+      if (!isFinite(v)) return;
+      if (opts.integer) v = Math.round(v);
+      if (opts.min != null && v < opts.min) v = opts.min;
+      if (opts.max != null && v > opts.max) v = opts.max;
+      state.wand[key] = v;
+      scheduleUpdate();
+    });
+    input.addEventListener("blur", function () {
+      var v = Number(input.value);
+      if (!isFinite(v)) v = state.wand[key];
+      if (opts.integer) v = Math.round(v);
+      if (opts.min != null) v = Math.max(opts.min, v);
+      if (opts.max != null) v = Math.min(opts.max, v);
+      state.wand[key] = v;
+      input.value = v;
+      scheduleUpdate();
+    });
+  }
+
+  function cycleSkin() {
+    state.skinIndex = (state.skinIndex + 1) % WAND_SKINS.length;
+    el.wandImage.src = "assets/wands/" + WAND_SKINS[state.skinIndex];
+    el.brandImage.src = "assets/wands/" + WAND_SKINS[state.skinIndex];
+    scheduleUpdate();
+  }
+
+  // ---------------- always cast / deck rendering ----------------
+  function renderAlways() {
+    var html = "";
+    for (var i = 0; i < 4; i++) {
+      var id = state.alwaysCast[i];
+      var spell = id ? getSpell(id) : null;
+      if (spell) {
+        html += '<button type="button" class="always-slot filled ' + typeClass(spell.type) + '" data-index="' + i +
+          '" draggable="true" title="' + esc(spell.name) + ' · 始终施放（右键查看详情）">' +
+          '<img src="assets/icons/' + spell.id + '.png" alt="" draggable="false">' +
+          '<span class="mini-remove" data-action="remove-always" title="移除">×</span>' +
+          '</button>';
+      } else {
+        html += '<button type="button" class="always-slot" data-index="' + i + '" title="拖入法术成为始终施放">' +
+          '<span class="plus">＋</span></button>';
+      }
+    }
+    el.alwaysRow.innerHTML = html;
+  }
+
+  function renderDeck() {
+    var html = "";
+    state.deck.forEach(function (card, index) {
+      var spell = getSpell(card.id);
+      if (!spell) return;
+      var useInfo = useBadgeInfo(spell);
+      var uses = useInfo.show
+        ? '<span class="slot-uses' + (useInfo.overridden ? " overridden" : "") + '" title="' + esc(useInfo.title) + '">' + useInfo.text + '</span>'
+        : "";
+      html += '<div class="deck-slot ' + typeClass(spell.type) + '" draggable="true" data-index="' + index +
+        '" data-uid="' + card.uid + '" title="' + esc(spell.name) + ' · ' + esc(spell.type) + '（右键查看详情）">' +
+        '<img src="assets/icons/' + spell.id + '.png" alt="" draggable="false">' +
+        '<span class="slot-index">' + (index + 1) + '</span>' + uses +
+        '<button type="button" class="slot-remove" data-action="remove-deck" title="移除">×</button>' +
+        '</div>';
+    });
+    el.deckSlots.innerHTML = html;
+    var empty = state.deck.length === 0;
+    el.deckPanel.classList.toggle("is-empty", empty);
+    var deckBase = "容量 ∞ · " + state.deck.length + " 个法术";
+    el.deckCountPill.dataset.baseText = deckBase;
+    el.deckCountPill.textContent = deckBase;
+    updateDeckFooter();
+    updateMultiSelectionUI();
+  }
+
+  function updateDeckFooter() {
+    if (!el.deckFooterOrder) return;
+    if (state.wand.shuffle) {
+      el.deckFooterOrder.textContent = "乱序法杖：每轮开始时打乱牌库顺序";
+      el.deckFooterShuffle.classList.remove("hidden");
+    } else {
+      el.deckFooterOrder.textContent = "非乱序：按槽位顺序从左到右施放";
+      el.deckFooterShuffle.classList.add("hidden");
+    }
+  }
+
+  function renderDeckAndAlways() {
+    renderDeck();
+    renderAlways();
+  }
+
+  function addCardToDeck(id, index) {
+    var spell = getSpell(id);
+    if (!spell) return;
+    var card = { uid: state.nextUid++, id: id };
+    if (typeof index !== "number" || index < 0 || index > state.deck.length) index = state.deck.length;
+    state.deck.splice(index, 0, card);
+    renderDeck();
+    scheduleUpdate();
+  }
+
+  function removeDeckAt(index) {
+    if (index == null || index < 0 || index >= state.deck.length) return;
+    state.deck.splice(index, 1);
+    renderDeck();
+    scheduleUpdate();
+  }
+
+  function addAlwaysCast(id, slotIndex) {
+    var spell = getSpell(id);
+    if (!spell) return false;
+    var idx = slotIndex;
+    if (idx == null || idx < 0 || idx >= 4) {
+      idx = state.alwaysCast.indexOf(null);
+      if (idx < 0) idx = state.alwaysCast.indexOf(undefined);
+      if (idx < 0) { showToast("始终施放槽已满（最多 4 个）"); return false; }
+    }
+    state.alwaysCast[idx] = id;
+    renderAlways();
+    scheduleUpdate();
+    return true;
+  }
+
+  function removeAlwaysAt(index) {
+    if (index == null || index < 0 || index >= 4) return;
+    state.alwaysCast[index] = null;
+    renderAlways();
+    scheduleUpdate();
+  }
+
+  // ---------------- library ----------------
+  function sortedSpells() {
+    var order = {};
+    TYPE_ORDER.forEach(function (t, i) { order[t] = i; });
+    return SPELLS.slice().sort(function (a, b) {
+      var ta = order[a.type] == null ? 99 : order[a.type];
+      var tb = order[b.type] == null ? 99 : order[b.type];
+      if (ta !== tb) return ta - tb;
+      return (a.sortID || 0) - (b.sortID || 0);
+    });
+  }
+
+  function buildLibrary() {
+    var counts = {};
+    SPELLS.forEach(function (s) { counts[s.type] = (counts[s.type] || 0) + 1; });
+
+    el.typeTabs.innerHTML = "";
+    var tabs = [{ type: "全部", count: SPELLS.length }];
+    TYPE_ORDER.forEach(function (t) {
+      if (counts[t]) tabs.push({ type: t, count: counts[t] });
+    });
+
+    var tabEls = {};
+    tabs.forEach(function (tab) {
+      var b = document.createElement("button");
+      b.type = "button";
+      b.className = "type-tab" + (tab.type === state.activeType ? " active" : "");
+      b.dataset.type = tab.type;
+      b.innerHTML = esc(tab.type) + '<span class="tab-count">' + tab.count + "</span>";
+      b.addEventListener("click", function () {
+        state.activeType = tab.type;
+        Object.keys(tabEls).forEach(function (k) {
+          tabEls[k].classList.toggle("active", k === state.activeType);
+        });
+        applyLibraryFilter();
+        el.spellGrid.scrollTop = 0;
+      });
+      tabEls[tab.type] = b;
+      el.typeTabs.appendChild(b);
+    });
+    state.tabs = tabEls;
+
+    var emptyEl = el.spellGrid.querySelector(".spell-grid-empty");
+    if (emptyEl) emptyEl.remove();
+    el.spellGrid.innerHTML = "";
+    var frag = document.createDocumentFragment();
+    var cards = [];
+    sortedSpells().forEach(function (spell) {
+      var card = document.createElement("div");
+      card.className = "spell-card " + typeClass(spell.type);
+      card.draggable = true;
+      card.tabIndex = 0;
+      card.dataset.id = spell.id;
+      card.dataset.type = spell.type;
+      card.dataset.search = (
+        spell.name + " " + spell.nameEn + " " + spell.nameOcn + " " + spell.id + " " +
+        spell.pageName + " " + spell.type
+      ).toLowerCase();
+      card.title = spell.name + " · " + spell.type;
+      card.innerHTML =
+        '<span class="spell-card-icon"><img src="assets/icons/' + spell.id + '.png" alt="" loading="lazy" draggable="false"></span>' +
+        '<span class="spell-card-type-dot"></span><span class="spell-card-uses"></span>' +
+        '<span class="spell-card-name">' + esc(spell.name) + "</span>";
+      frag.appendChild(card);
+      cards.push(card);
+    });
+    el.spellGrid.appendChild(frag);
+    if (!emptyEl) {
+      emptyEl = document.createElement("div");
+      emptyEl.className = "spell-grid-empty hidden";
+      emptyEl.id = "spell-grid-empty";
+      emptyEl.textContent = "没有匹配的法术";
+    }
+    el.spellGrid.appendChild(emptyEl);
+    state.libraryCards = cards;
+    state.libraryEmpty = emptyEl;
+    refreshLibraryUses();
+    // If a user searches while the image is missing, hide it gracefully.
+    el.spellGrid.querySelectorAll(".spell-card img").forEach(function (img) {
+      img.addEventListener("error", function () { img.style.visibility = "hidden"; });
+    });
+    applyLibraryFilter();
+  }
+
+  function applyLibraryFilter() {
+    if (state.multiSelection.source === "library") clearMultiSelection();
+    var q = state.search.trim().toLowerCase();
+    var shown = 0;
+    state.libraryCards.forEach(function (card) {
+      var okType = state.activeType === "全部" || card.dataset.type === state.activeType;
+      var okSearch = !q || card.dataset.search.indexOf(q) >= 0;
+      var ok = okType && okSearch;
+      card.classList.toggle("hidden", !ok);
+      if (ok) shown++;
+    });
+    if (state.libraryEmpty) state.libraryEmpty.classList.toggle("hidden", shown > 0);
+    var baseText = (q || state.activeType !== "全部")
+      ? ("显示 " + shown + " / " + allSpellCount())
+      : (allSpellCount() + " 个法术");
+    el.libraryCountPill.dataset.baseText = baseText;
+    updateMultiSelectionUI();
+  }
+
+  // ---------------- drag & drop ----------------
+  function setDragState(e, source, spellId, index, node) {
+    state.drag = { source: source, spellId: spellId, index: index };
+    try {
+      e.dataTransfer.effectAllowed = source === "library" ? "copy" : "move";
+      e.dataTransfer.setData("text/plain", spellId);
+    } catch (err) { /* noop */ }
+    if (node) {
+      node.classList.add("dragging");
+    }
+  }
+
+  function clearDragState() {
+    state.drag = null;
+    document.querySelectorAll(".dragging").forEach(function (n) { n.classList.remove("dragging"); });
+    clearDropHints();
+  }
+
+  function clearDropHints() {
+    document.querySelectorAll(".drop-left,.drop-right,.drag-over").forEach(function (n) {
+      n.classList.remove("drop-left", "drop-right", "drag-over");
+    });
+  }
+
+  function deckDropIndex(e) {
+    var target = e.target;
+    var slot = target && target.closest ? target.closest(".deck-slot") : null;
+    if (!slot) {
+      var tail = target && target.closest ? target.closest(".deck-drop-tail") : null;
+      if (!tail) return state.deck.length;
+      return state.deck.length;
+    }
+    var idx = Number(slot.dataset.index);
+    if (!isFinite(idx)) return state.deck.length;
+    var rect = slot.getBoundingClientRect();
+    return e.clientX < rect.left + rect.width / 2 ? idx : idx + 1;
+  }
+
+  function updateDeckDropHints(e) {
+    clearDropHints();
+    if (!state.drag) return;
+    var target = e.target;
+    var slot = target && target.closest ? target.closest(".deck-slot") : null;
+    if (slot) {
+      var idx = Number(slot.dataset.index);
+      var rect = slot.getBoundingClientRect();
+      slot.classList.add(e.clientX < rect.left + rect.width / 2 ? "drop-left" : "drop-right");
+      return;
+    }
+    if (el.deckDropTail) el.deckDropTail.classList.add("drag-over");
+  }
+
+  function handleDeckDrop(e) {
+    if (!state.drag) return;
+    var drag = state.drag;
+    var idx = deckDropIndex(e);
+    clearDropHints();
+    if (drag.source === "library") {
+      addCardToDeck(drag.spellId, idx);
+      showToast("已加入法杖");
+    } else if (drag.source === "deck") {
+      var from = drag.index;
+      var to = idx;
+      if (from === to || from === to - 1) {
+        // No-op: dropping next to itself.
+      } else {
+        if (to > from) to--;
+        var card = state.deck.splice(from, 1)[0];
+        state.deck.splice(clamp(to, 0, state.deck.length), 0, card);
+        renderDeck();
+        scheduleUpdate();
+      }
+    } else if (drag.source === "always") {
+      var c = { uid: state.nextUid++, id: drag.spellId };
+      state.alwaysCast[drag.index] = null;
+      renderAlways();
+      state.deck.splice(clamp(idx, 0, state.deck.length), 0, c);
+      renderDeck();
+      scheduleUpdate();
+      showToast("已移出始终施放并加入法杖");
+    }
+    clearDragState();
+  }
+
+  function alwaysSlotFromEvent(e) {
+    var target = e.target;
+    var slot = target && target.closest ? target.closest(".always-slot") : null;
+    if (slot) return Number(slot.dataset.index);
+    return -1;
+  }
+
+  function handleAlwaysDrop(e, forcedSlot) {
+    if (!state.drag) return;
+    var drag = state.drag;
+    var slot = forcedSlot != null ? forcedSlot : alwaysSlotFromEvent(e);
+    if (slot < 0) {
+      slot = state.alwaysCast.indexOf(null);
+      if (slot < 0) { showToast("始终施放槽已满（最多 4 个）"); return; }
+    }
+    if (drag.source === "library") {
+      state.alwaysCast[slot] = drag.spellId;
+      showToast("设为始终施放");
+    } else if (drag.source === "always") {
+      if (drag.index === slot) { clearDragState(); return; }
+      var tmp = state.alwaysCast[slot];
+      state.alwaysCast[slot] = state.alwaysCast[drag.index];
+      state.alwaysCast[drag.index] = tmp;
+      showToast("已交换始终施放槽");
+    } else if (drag.source === "deck") {
+      var card = state.deck.splice(drag.index, 1)[0];
+      if (!card) { clearDragState(); return; }
+      state.alwaysCast[slot] = card.id;
+      renderDeck();
+      showToast("设为始终施放");
+    }
+    renderAlways();
+    scheduleUpdate();
+    clearDragState();
+  }
+
+  // ---------------- simulation / result panel ----------------
+  function refreshSimulation() {
+    var result;
+    try {
+      result = Sim.simulateRound({
+        wand: {
+          name: state.wand.name,
+          shuffle: state.wand.shuffle,
+          spellsPerCast: state.wand.spellsPerCast,
+          castDelay: state.wand.castDelay,
+          rechargeTime: state.wand.rechargeTime,
+          manaMax: state.wand.manaMax,
+          manaCharge: state.wand.manaCharge,
+          spread: state.wand.spread
+        },
+        deck: deckIds(),
+        alwaysCast: alwaysIds(),
+        useOverrides: state.useOverrides,
+        seed: state.seed
+      });
+    } catch (err) {
+      console.error(err);
+      state.dps = null;
+      if (typeof updateDpsPanel === "function") updateDpsPanel();
+      showToast("模拟出错：" + (err && err.message ? err.message : err));
+      return;
+    }
+    state.simulation = result;
+    try {
+      state.dps = window.NoitaDps ? window.NoitaDps.calculate(result, { getSpell: Sim.getSpell, simulator: Sim }) : null;
+    } catch (dpsErr) {
+      console.error(dpsErr);
+      state.dps = null;
+    }
+    updateResultPanel(result);
+    updateDpsPanel();
+    renderFlow(result);
+  }
+
+  function setVal(el, text) {
+    if (!el) return;
+    el.textContent = text;
+  }
+  function setRowTitle(el, text) {
+    if (!el || !el.closest) return;
+    var row = el.closest(".compare-row");
+    if (row && text) row.title = text;
+  }
+
+  function markChange(node, baseFrames, effFrames, lowerBetter) {
+    if (!node) return;
+    node.classList.remove("down", "up", "same");
+    if (effFrames == null || baseFrames == null) return;
+    if (effFrames === baseFrames) node.classList.add("same");
+    else if (effFrames < baseFrames) node.classList.add(lowerBetter === false ? "up" : "down");
+    else node.classList.add(lowerBetter === false ? "down" : "up");
+  }
+
+  function updateResultPanel(result) {
+    var w = state.wand;
+    var eff = result.effective;
+    var sum = result.summary;
+    var hasCasts = result.casts.length > 0;
+    var baseCastFrames = framesFromSeconds(w.castDelay);
+    var baseRechargeFrames = framesFromSeconds(w.rechargeTime);
+
+    setVal(el.resCastBase, fmtSecFromSeconds(w.castDelay));
+    setVal(el.resRechargeBase, fmtSecFromSeconds(w.rechargeTime));
+    setVal(el.resSpreadBase, fmtDeg(w.spread));
+    setVal(el.resManaBase, fmtNum(w.manaMax, 0));
+    setVal(el.resManaChargeBase, fmtNum(w.manaCharge, 0) + "/s");
+    setVal(el.resSpellsBase, String(w.spellsPerCast));
+    setVal(el.resShuffleBase, w.shuffle ? "是" : "否");
+    setVal(el.resCapacitySub, "已用 " + state.deck.length + " 格");
+
+    if (el.resCastEff) {
+      if (hasCasts) setVal(el.resCastEff, fmtSecFromFrames(eff.castDelayFrames));
+      else setVal(el.resCastEff, "—");
+      markChange(el.resCastEff, baseCastFrames, eff.castDelayFrames, true);
+    }
+    if (el.resCastSub) {
+      if (!hasCasts) el.resCastSub.textContent = "首块 · 未施法";
+      else if (eff.castDelays.length > 1) {
+        el.resCastSub.textContent = "首块 · 各次 " + eff.castDelays.map(function (f) { return fmtSecFromFrames(f); }).join(" / ");
+      } else {
+        el.resCastSub.textContent = "首块 · 仅 1 次施法";
+      }
+    }
+
+    if (el.resRechargeEff) {
+      if (hasCasts) {
+        setVal(el.resRechargeEff, eff.rechargeSkipped ? "0.00s" : fmtSecFromFrames(eff.rechargeFrames));
+      } else {
+        setVal(el.resRechargeEff, "—");
+      }
+      markChange(el.resRechargeEff, baseRechargeFrames, hasCasts ? eff.rechargeFrames : null, true);
+    }
+    if (el.resRechargeSub) {
+      if (!hasCasts) el.resRechargeSub.textContent = "本轮合计 · 未施法";
+      else if (eff.rechargeSkipped) el.resRechargeSub.textContent = "刷新环：跳过充能（简化）";
+      else el.resRechargeSub.textContent = "本轮合计 · 实际最短 1 帧";
+    }
+
+    if (el.resSpreadEff) {
+      if (hasCasts) setVal(el.resSpreadEff, fmtDeg(eff.spreadFirst));
+      else setVal(el.resSpreadEff, "—");
+      markChange(el.resSpreadEff, w.spread, hasCasts ? eff.spreadFirst : null, true);
+    }
+    if (el.resSpreadSub) {
+      if (!hasCasts) el.resSpreadSub.textContent = "首块 · 未施法";
+      else if (eff.spreads.length > 1) {
+        el.resSpreadSub.textContent = "首块 · 各次 " + eff.spreads.map(function (v) { return fmtDeg(v); }).join(" / ");
+      } else {
+        el.resSpreadSub.textContent = "首块（不含弹体自身散射）";
+      }
+    }
+    // 这些说明已经折叠为行标题提示，面板里保留更紧凑的一行数值。
+    setRowTitle(el.resCastEff, el.resCastSub && el.resCastSub.textContent);
+    setRowTitle(el.resRechargeEff, el.resRechargeSub && el.resRechargeSub.textContent);
+    setRowTitle(el.resSpreadEff, el.resSpreadSub && el.resSpreadSub.textContent);
+
+    setVal(el.sumCasts, String(sum.castCount));
+    el.sumTime.innerHTML = fmtNum(sum.totalTimeSeconds, 2) + '<span class="summary-unit">s</span>';
+    setVal(el.sumManaCost, fmtNum(sum.totalManaCost, 1));
+    setVal(el.sumMinMana, fmtNum(sum.minMana, 1));
+    setVal(el.sumSkipped, String(sum.skipped));
+    setVal(el.sumNodes, String(sum.nodeCount));
+
+    if (el.resultAlert) {
+      var alertText = "";
+      var alertClass = "";
+      if (sum.truncated) {
+        alertText = "模拟已截断：" + sum.truncated + "。统计与树只反映截断前的结果。";
+      } else if (!sum.roundComplete) {
+        alertText = "这一轮未能完整结束（可能无法抽取法术）。统计为当前模拟进度。";
+      } else if (eff.rechargeSkipped) {
+        alertText = "检测到魔杖刷新：本轮提前结束并跳过充能（该行为在本模拟器中为简化展示）。";
+        alertClass = "info";
+      } else if (sum.wrapped) {
+        alertText = "本轮发生回绕：回绕后本次施法结束，法杖进入充能。";
+        alertClass = "info";
+      }
+      if (alertText) {
+        el.resultAlert.textContent = alertText;
+        el.resultAlert.classList.remove("hidden", "info");
+        if (alertClass) el.resultAlert.classList.add(alertClass);
+      } else {
+        el.resultAlert.classList.add("hidden");
+      }
+    }
+
+    if (el.flowCastPill) el.flowCastPill.textContent = sum.castCount + " 次施法";
+    if (el.flowNodePill) el.flowNodePill.textContent = sum.nodeCount + " 节点";
+    if (el.flowTimePill) el.flowTimePill.textContent = fmtSecFromSeconds(sum.totalTimeSeconds, 2);
+  }
+
+  function updateDpsPanel() {
+    if (!el.dpsValue) return;
+    var d = state.dps;
+    var has = !!(d && d.hasCasts && d.expectedDps != null && isFinite(d.expectedDps));
+    if (el.dpsPanel) el.dpsPanel.classList.toggle("is-empty", !has);
+    setVal(el.dpsValue, has ? fmtDpsNumber(d.expectedDps) : "—");
+    setVal(el.dpsBase, has ? fmtDpsNumber(d.baseDps) : "—");
+    setVal(el.dpsRoundDamage, has ? fmtDpsNumber(d.totalExpectedDamage) : "—");
+    setVal(el.dpsRoundTime, has ? fmtSecFromSeconds(d.timeSeconds, 2) : "—");
+    setVal(el.dpsCritFactor, has && d.totalBaseDamage > 0 ? "×" + fmtNum(d.critFactor, 2) : "—");
+    if (el.dpsValue) {
+      el.dpsValue.title = has ? "期望 DPS（精确值 " + fmtNum(d.expectedDps, 3) + "）" : "";
+    }
+    if (el.dpsBadge) {
+      var badge = "";
+      if (d && d.truncated) badge = "截断";
+      else if (d && d.incomplete) badge = "未完整";
+      if (badge) {
+        el.dpsBadge.textContent = badge;
+        el.dpsBadge.title = d && d.truncated ? d.truncated : "本轮未完整结束";
+        el.dpsBadge.classList.remove("hidden");
+      } else {
+        el.dpsBadge.classList.add("hidden");
+      }
+    }
+    if (el.btnDpsDetail) el.btnDpsDetail.disabled = !(d && d.hasCasts);
+  }
+
+  // ---------------- flow layout / rendering ----------------
+  function nodeMetrics(node) {
+    var names = state.showNames;
+    if (node.kind === "root") return { w: 96, h: names ? 104 : 92, cw: 86, ch: 86 };
+    if (node.kind === "cast") return { w: 56, h: names ? 58 : 46, cw: 42, ch: 42 };
+    if (node.kind === "skip") return { w: 80, h: names ? 88 : 64, cw: 60, ch: 60 };
+    return { w: 80, h: names ? 90 : 64, cw: 60, ch: 60 };
+  }
+
+  function collectNodes(node, out) {
+    out.push(node);
+    (node.children || []).forEach(function (c) { collectNodes(c, out); });
+  }
+
+  function layoutFlow(root) {
+    var SLOT_W = 96;
+    var GAP_X = 48;
+    var GAP_Y = state.showNames ? 12 : 9;
+
+    var order = [];
+    collectNodes(root, order);
+    var map = {};
+    order.forEach(function (n) {
+      var m = nodeMetrics(n);
+      n._w = m.w; n._h = m.h; n._cw = m.cw; n._ch = m.ch;
+      n.children = n.children || [];
+      map[n.nid] = n;
+    });
+
+    function measure(node) {
+      if (!node.children.length) { node._subH = node._h; return; }
+      var total = 0;
+      node.children.forEach(function (c, i) {
+        measure(c);
+        total += c._subH + (i > 0 ? GAP_Y : 0);
+      });
+      node._childTotal = total;
+      node._subH = Math.max(node._h, total);
+    }
+    function placeY(node, top) {
+      node._y = top + (node._subH - node._h) / 2;
+      if (node.children.length) {
+        var childTop = top + (node._subH - node._childTotal) / 2;
+        node.children.forEach(function (c) {
+          placeY(c, childTop);
+          childTop += c._subH + GAP_Y;
+        });
+      }
+    }
+    measure(root);
+    placeY(root, 10);
+    order.forEach(function (n) {
+      n._x = n.depth * (SLOT_W + GAP_X) + (SLOT_W - n._w) / 2 + 22;
+    });
+
+    var maxX = 0, maxY = 0;
+    order.forEach(function (n) {
+      maxX = Math.max(maxX, n._x + n._w);
+      maxY = Math.max(maxY, n._y + n._h);
+    });
+    var bounds = { w: maxX + 24, h: maxY + 18, minX: 0, minY: 0 };
+    return { nodes: order, map: map, bounds: bounds, order: order };
+  }
+
+  function cardPorts(node) {
+    return {
+      outX: node._x + node._w / 2 + node._cw / 2,
+      inX: node._x + node._w / 2 - node._cw / 2,
+      y: node._y + node._ch / 2
+    };
+  }
+
+  function edgeColor(type) {
+    switch (type) {
+      case "cast": return "#f0c75e";
+      case "always": return "#f0c75e";
+      case "draw": return "#78b7ff";
+      case "multicast": return "#7ee08f";
+      case "trigger": return "#ff6f87";
+      case "store": return "#ffb35c";
+      case "copy": return "#c29cff";
+      case "divide": return "#b78bff";
+      case "skip": return "#ff6f87";
+      default: return "#78b7ff";
+    }
+  }
+
+  function nodeBadgeHtml(node) {
+    var badgesLeft = [];
+    var badgesRight = [];
+    var cls = node.cls || (node.spell && node.spell._cls);
+    if (node.kind === "skip") {
+      badgesLeft.push('<span class="node-badge badge-skip">跳过</span>');
+    } else if (node.kind === "spell" && cls) {
+      if (node.isAlways) badgesLeft.push('<span class="node-badge badge-always">始终</span>');
+      if (cls.triggerKind) badgesLeft.push('<span class="node-badge badge-trigger">' + esc(TRIGGER_LABEL[cls.triggerKind] || "触发") + '</span>');
+      if (cls.addTrigger) badgesLeft.push('<span class="node-badge badge-trigger">追加</span>');
+      if (cls.divide) badgesLeft.push('<span class="node-badge badge-copy">÷' + cls.divide + '</span>');
+      if (cls.isReset) badgesLeft.push('<span class="node-badge badge-simple">刷新</span>');
+      if (cls.isBurstX) badgesLeft.push('<span class="node-badge badge-multi">穷尽</span>');
+      else if (node.spell.type === "多重释放" && cls.effectiveDraw > 1 && !node.isCopy) {
+        badgesLeft.push('<span class="node-badge badge-multi">×' + cls.effectiveDraw + '</span>');
+      } else if (node.spell.type === "多重释放" && node.isCopy && cls.effectiveDraw > 1) {
+        badgesLeft.push('<span class="node-badge badge-multi">×' + cls.effectiveDraw + '</span>');
+      }
+      if (cls.isCondition) badgesLeft.push('<span class="node-badge badge-cond">条件</span>');
+      if (node.isCopy) badgesRight.push('<span class="node-badge badge-copy">复制</span>');
+      if (node.isRandom || node.isRandomExternal) badgesRight.push('<span class="node-badge badge-random">随机</span>');
+      if (node.isSimplified) badgesRight.push('<span class="node-badge badge-simple">≈</span>');
+    }
+    var html = "";
+    if (badgesLeft.length) html += '<span class="node-badges left">' + badgesLeft.join("") + "</span>";
+    if (badgesRight.length) html += '<span class="node-badges right">' + badgesRight.join("") + "</span>";
+    return html;
+  }
+
+  function nodeUsesHtml(node) {
+    if (node.kind !== "spell") return "";
+    if (typeof node.spell.uses !== "number") return "";
+    if (node.isCopy) return "";
+    if (node.usesAfter === null && usesOverridden(node.spell.id) && state.useOverrides[node.spell.id] === null) {
+      return '<span class="node-uses overridden">∞</span>';
+    }
+    var n = (node.usesAfter == null) ? node.spell.uses : node.usesAfter;
+    if (typeof n !== "number") return "";
+    return '<span class="node-uses' + (usesOverridden(node.spell.id) ? " overridden" : "") + '">×' + n + "</span>";
+  }
+
+  function renderFlow(result) {
+    var world = el.flowWorld;
+    var svg = el.flowEdges;
+    var nodesHost = el.flowNodes;
+    var casts = result.casts || [];
+    el.flowPanel.classList.toggle("hide-node-names", !state.showNames);
+
+    if (!casts.length) {
+      el.flowEmpty.classList.remove("hidden");
+      el.flowWarning.classList.add("hidden");
+      el.flowRoundTag.textContent = "";
+      nodesHost.innerHTML = "";
+      svg.innerHTML = "";
+      svg.setAttribute("width", 0);
+      svg.setAttribute("height", 0);
+      state.flowBounds = null;
+      state.nodeByNid = {};
+      state.view = { scale: 1, x: 0, y: 0 };
+      applyView();
+      return;
+    }
+    el.flowEmpty.classList.add("hidden");
+
+    var layout = layoutFlow(result.root);
+    state.flowBounds = layout.bounds;
+    state.nodeByNid = layout.map;
+    state.flowLayout = layout;
+
+    var W = Math.max(1, layout.bounds.w);
+    var H = Math.max(1, layout.bounds.h);
+    world.style.width = W + "px";
+    world.style.height = H + "px";
+    svg.setAttribute("width", W);
+    svg.setAttribute("height", H);
+    svg.setAttribute("viewBox", "0 0 " + W + " " + H);
+
+    // edges
+    svg.innerHTML = "";
+    var edgeFrag = document.createDocumentFragment();
+    layout.nodes.forEach(function (node) {
+      if (!node.parent) return;
+      var p = node.parent;
+      var parentPorts = cardPorts(p);
+      var childPorts = cardPorts(node);
+      var type = node.edgeType || "draw";
+      var color = edgeColor(type);
+      var trunkX = parentPorts.outX + 24;
+      var d = "M " + parentPorts.outX.toFixed(1) + " " + parentPorts.y.toFixed(1) +
+        " H " + trunkX.toFixed(1) + " V " + childPorts.y.toFixed(1) +
+        " H " + childPorts.inX.toFixed(1);
+      var path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+      path.setAttribute("d", d);
+      path.setAttribute("fill", "none");
+      path.setAttribute("stroke", color);
+      path.setAttribute("stroke-width", type === "cast" ? "2.3" : "1.85");
+      path.setAttribute("stroke-linecap", "round");
+      path.setAttribute("stroke-linejoin", "round");
+      path.setAttribute("opacity", type === "skip" ? "0.65" : "0.88");
+      if (type === "copy" || type === "divide") path.setAttribute("stroke-dasharray", "5 4");
+      if (type === "skip") path.setAttribute("stroke-dasharray", "3 3");
+      if (node.edgeType === "always") path.setAttribute("stroke-dasharray", "2 4");
+      edgeFrag.appendChild(path);
+      if (node.edgeLabel) {
+        var label = document.createElementNS("http://www.w3.org/2000/svg", "text");
+        label.setAttribute("x", (childPorts.inX - 6).toFixed(1));
+        label.setAttribute("y", (childPorts.y - 6).toFixed(1));
+        label.setAttribute("text-anchor", "end");
+        label.setAttribute("fill", color);
+        label.setAttribute("font-size", "13.5");
+        label.setAttribute("font-family", "'Cascadia Mono', Consolas, 'Microsoft YaHei UI', sans-serif");
+        label.setAttribute("font-weight", "700");
+        label.setAttribute("paint-order", "stroke");
+        label.setAttribute("stroke", "#050b0d");
+        label.setAttribute("stroke-width", "4");
+        label.setAttribute("stroke-linejoin", "round");
+        label.setAttribute("opacity", "0.95");
+        label.textContent = node.edgeLabel;
+        edgeFrag.appendChild(label);
+      }
+    });
+    svg.appendChild(edgeFrag);
+
+    // nodes
+    var html = "";
+    layout.nodes.forEach(function (node) {
+      if (node.kind === "root") {
+        html += '<button type="button" class="tree-node root-node" data-nid="' + node.nid +
+          '" style="left:' + node._x.toFixed(1) + 'px;top:' + node._y.toFixed(1) + 'px;width:' + node._w + 'px;height:' + node._h + 'px">' +
+          '<span class="node-card"><img src="assets/wands/' + WAND_SKINS[state.skinIndex] + '" alt="" draggable="false"></span>' +
+          '<span class="node-name">' + esc(state.wand.name || "法杖") + '</span></button>';
+        return;
+      }
+      if (node.kind === "cast") {
+        html += '<button type="button" class="tree-node cast-node" data-nid="' + node.nid +
+          '" style="left:' + node._x.toFixed(1) + 'px;top:' + node._y.toFixed(1) + 'px;width:' + node._w + 'px;height:' + node._h + 'px">' +
+          '<span class="node-card">' + node.index + '</span>' +
+          '<span class="cast-label">施法</span></button>';
+        return;
+      }
+      var spell = node.spell;
+      var cls = typeClass(spell ? spell.type : "其他");
+      var classes = "tree-node spell-node " + cls;
+      if (node.isCopy) classes += " is-copy";
+      if (node.isAlways) classes += " is-always";
+      if (node.isRandom || node.isRandomExternal) classes += " is-random";
+      if (node.isSimplified) classes += " is-simplified";
+      if (node.kind === "skip") classes += " is-skip";
+      var img = spell ? '<img src="assets/icons/' + spell.id + '.png" alt="" draggable="false">' : "";
+      var name = node.name || (spell ? spell.name : "未知");
+      html += '<button type="button" class="' + classes + '" data-nid="' + node.nid +
+        '" style="left:' + node._x.toFixed(1) + 'px;top:' + node._y.toFixed(1) + 'px;width:' + node._w + 'px;height:' + node._h + 'px" title="' + esc(name) + '">' +
+        '<span class="node-card">' + img + nodeBadgeHtml(node) + nodeUsesHtml(node) + '</span>' +
+        '<span class="node-name">' + esc(name) + '</span></button>';
+    });
+    nodesHost.innerHTML = html;
+
+    var warning = "";
+    if (result.summary.truncated) warning = "模拟已截断：" + result.summary.truncated;
+    else if (!result.summary.roundComplete) warning = "本轮未完整结束，树只显示已生成的预载部分";
+    if (warning) {
+      el.flowWarning.textContent = warning;
+      el.flowWarning.classList.remove("hidden");
+    } else {
+      el.flowWarning.classList.add("hidden");
+    }
+
+    var tag = "种子 " + result.seed + " · " + (state.wand.shuffle ? "乱序" : "非乱序") + " · 满蓝起手";
+    if (result.summary.resetSkippedRecharge) tag += " · 刷新环";
+    else if (result.summary.wrapped) tag += " · 回绕";
+    if (result.summary.truncated) tag += " · 已截断";
+    el.flowRoundTag.textContent = tag;
+
+    if (state.autoFit) {
+      // Defer fit until after layout/styles are applied.
+      requestAnimationFrame(fitView);
+    } else {
+      applyView();
+    }
+  }
+
+  function applyView() {
+    var v = state.view;
+    el.flowWorld.style.transform = "translate(" + v.x + "px," + v.y + "px) scale(" + v.scale + ")";
+    el.zoomReadout.textContent = Math.round(v.scale * 100) + "%";
+  }
+
+  function fitView() {
+    var bounds = state.flowBounds;
+    if (!bounds) {
+      state.view = { scale: 1, x: 0, y: 0 };
+      applyView();
+      return;
+    }
+    var rect = el.flowViewport.getBoundingClientRect();
+    if (rect.width < 20 || rect.height < 20) return;
+    var paddingX = 46, paddingY = 42;
+    var scale = Math.min((rect.width - paddingX) / bounds.w, (rect.height - paddingY) / bounds.h, 1.15);
+    if (!isFinite(scale) || scale <= 0) scale = 1;
+    scale = clamp(scale, 0.06, 1.15);
+    var x = (rect.width - bounds.w * scale) / 2;
+    var y = (rect.height - bounds.h * scale) / 2;
+    state.view = { scale: scale, x: x, y: y };
+    applyView();
+  }
+
+  function zoomAt(factor, clientX, clientY) {
+    var rect = el.flowViewport.getBoundingClientRect();
+    var mx = (clientX == null) ? rect.width / 2 : clientX - rect.left;
+    var my = (clientY == null) ? rect.height / 2 : clientY - rect.top;
+    var old = state.view.scale;
+    var next = clamp(old * factor, 0.08, 2.6);
+    if (next === old) return;
+    state.view.x = mx - (mx - state.view.x) * (next / old);
+    state.view.y = my - (my - state.view.y) * (next / old);
+    state.view.scale = next;
+    state.autoFit = false;
+    if (el.toggleAutoFit) el.toggleAutoFit.checked = false;
+    applyView();
+  }
+
+  function bindFlowInteractions() {
+    var viewport = el.flowViewport;
+    var draggingPan = false;
+    var panStart = null;
+
+    viewport.addEventListener("wheel", function (e) {
+      if (!state.flowBounds) return;
+      e.preventDefault();
+      var factor = Math.pow(1.0015, -e.deltaY);
+      zoomAt(factor, e.clientX, e.clientY);
+    }, { passive: false });
+
+    viewport.addEventListener("pointerdown", function (e) {
+      if (e.button !== 0) return;
+      if (e.target && e.target.closest && e.target.closest(".tree-node")) return;
+      if (!state.flowBounds) return;
+      draggingPan = true;
+      panStart = { x: e.clientX, y: e.clientY, vx: state.view.x, vy: state.view.y };
+      viewport.classList.add("panning");
+      try { viewport.setPointerCapture(e.pointerId); } catch (err) { /* noop */ }
+      hideTooltip();
+    });
+    viewport.addEventListener("pointermove", function (e) {
+      if (!draggingPan) return;
+      var dx = e.clientX - panStart.x;
+      var dy = e.clientY - panStart.y;
+      state.view.x = panStart.vx + dx;
+      state.view.y = panStart.vy + dy;
+      state.autoFit = false;
+      if (el.toggleAutoFit) el.toggleAutoFit.checked = false;
+      applyView();
+    });
+    function endPan(e) {
+      if (!draggingPan) return;
+      draggingPan = false;
+      viewport.classList.remove("panning");
+      try { viewport.releasePointerCapture(e.pointerId); } catch (err) { /* noop */ }
+    }
+    viewport.addEventListener("pointerup", endPan);
+    viewport.addEventListener("pointercancel", endPan);
+
+    el.btnZoomIn.addEventListener("click", function () { if (state.flowBounds) zoomAt(1.2); });
+    el.btnZoomOut.addEventListener("click", function () { if (state.flowBounds) zoomAt(1 / 1.2); });
+    el.btnFit.addEventListener("click", function () { if (state.flowBounds) fitView(); });
+    el.toggleAutoFit.addEventListener("change", function () {
+      state.autoFit = el.toggleAutoFit.checked;
+      if (state.autoFit) fitView();
+    });
+    el.toggleNames.addEventListener("change", function () {
+      state.showNames = el.toggleNames.checked;
+      el.flowPanel.classList.toggle("hide-node-names", !state.showNames);
+      if (state.simulation) renderFlow(state.simulation);
+    });
+
+    el.flowNodes.addEventListener("click", function (e) {
+      var nodeEl = e.target.closest ? e.target.closest(".tree-node") : null;
+      if (!nodeEl) return;
+      var node = state.nodeByNid[nodeEl.dataset.nid];
+      if (!node) return;
+      if (node.kind === "root") {
+        showToast("法杖：" + (state.wand.name || "法杖") + " · 本轮 " + (state.simulation ? state.simulation.summary.castCount : 0) + " 次施法");
+      } else if (node.kind === "cast") {
+        showToast("施法 #" + node.index + " · 延迟 " + fmtSecFromFrames(node.delayFrames) + " · 本轮该块净蓝耗 " + fmtNum(node.cost, 1));
+      } else if (node.kind === "skip") {
+        if (node.spellId) openSpellModal(node.spellId, { source: "tree", node: node });
+        else showToast(node.reason || "被跳过的法术");
+      } else if (node.spellId) {
+        openSpellModal(node.spellId, { source: "tree", node: node });
+      }
+    });
+    el.flowNodes.addEventListener("contextmenu", function (e) {
+      var nodeEl = e.target.closest ? e.target.closest(".tree-node") : null;
+      if (!nodeEl) return;
+      e.preventDefault();
+      var node = state.nodeByNid[nodeEl.dataset.nid];
+      if (node && node.spellId) openSpellModal(node.spellId, { source: "tree", node: node });
+    });
+
+    el.flowNodes.addEventListener("mouseover", function (e) {
+      var nodeEl = e.target.closest ? e.target.closest(".tree-node") : null;
+      if (!nodeEl) return;
+      var nid = nodeEl.dataset.nid;
+      if (state.hoverNid === nid) return;
+      state.hoverNid = nid;
+      var node = state.nodeByNid[nid];
+      if (node) showTooltip(tooltipForNode(node), e);
+    });
+    el.flowNodes.addEventListener("mouseout", function (e) {
+      var nodeEl = e.target.closest ? e.target.closest(".tree-node") : null;
+      if (!nodeEl) return;
+      var to = e.relatedTarget;
+      if (to && nodeEl.contains(to)) return;
+      state.hoverNid = null;
+      hideTooltip();
+    });
+    viewport.addEventListener("mousemove", function (e) {
+      if (!el.tooltip.classList.contains("hidden")) positionTooltip(e.clientX, e.clientY);
+    });
+  }
+
+  // ---------------- tooltip ----------------
+  function tooltipForNode(node) {
+    if (!node) return "";
+    if (node.kind === "root") {
+      return '<div class="tt-title">' + esc(state.wand.name || "法杖") + '</div>' +
+        '<div class="tt-sub">根节点 · 本轮施法预载</div>' +
+        '<div class="tt-line"><span>施放延迟（基础）</span><b>' + esc(fmtSecFromSeconds(state.wand.castDelay)) + '</b></div>' +
+        '<div class="tt-line"><span>充能时间（基础）</span><b>' + esc(fmtSecFromSeconds(state.wand.rechargeTime)) + '</b></div>' +
+        '<div class="tt-line"><span>法术数/施放</span><b>' + esc(String(state.wand.spellsPerCast)) + '</b></div>' +
+        '<div class="tt-line"><span>已填充</span><b>' + state.deck.length + ' / ∞</b></div>';
+    }
+    if (node.kind === "cast") {
+      return '<div class="tt-title">第 ' + node.index + ' 次施法</div>' +
+        '<div class="tt-sub">施法块 · 施放延迟 ' + esc(fmtSecFromFrames(node.delayFrames)) + '</div>' +
+        '<div class="tt-line"><span>该块净蓝耗</span><b>' + esc(fmtNum(node.cost, 1)) + '</b></div>' +
+        '<div class="tt-line"><span>该块散射</span><b>' + esc(fmtDeg(node.spread)) + '</b></div>' +
+        '<div class="tt-line"><span>预载结束法力</span><b>' + esc(fmtNum(node.manaAfter, 1)) + '</b></div>' +
+        (node.noProjectileDelay ? '<div class="tt-note">本次施法没有生成投射物：按规则不应用施放延迟，只应用充能时间。</div>' : '') +
+        (node.resetSeen ? '<div class="tt-note">该块含刷新环：本轮提前结束（简化）。</div>' : '') +
+        (node.wrapped ? '<div class="tt-note">该块发生回绕：本轮结束后进入充能。</div>' : '');
+    }
+    if (node.kind === "skip") {
+      return '<div class="tt-title">跳过：' + esc(node.name || "无效法术") + '</div>' +
+        '<div class="tt-sub">' + esc(node.type || "") + ' · 未进入手牌</div>' +
+        '<div class="tt-desc">原因：' + esc(node.reason || "无效抽取") + '</div>';
+    }
+    var spell = node.spell;
+    if (!spell) return "";
+    var cls = node.cls || spell._cls || {};
+    var lines = "";
+    lines += '<div class="tt-line"><span>蓝耗</span><b>' + esc(fmtNum(spell.mana, 1)) + '</b></div>';
+    lines += '<div class="tt-line"><span>抽取数</span><b>' + esc(String(spell.draw || 0)) + '</b></div>';
+    lines += '<div class="tt-line"><span>施放延迟</span><b>' + esc(spellDelayText(spell.castDelay)) + '</b></div>';
+    lines += '<div class="tt-line"><span>充能延迟</span><b>' + esc(spellDelayText(spell.rechargeDelay)) + '</b></div>';
+    lines += '<div class="tt-line"><span>使用次数</span><b>' + esc(useCountText(spell)) + '</b></div>';
+    var extra = "";
+    if (node.isCopy) extra += '<div class="tt-note">复制体：不消耗蓝耗、使用次数与施法时序（简化）。</div>';
+    if (node.isAlways) extra += '<div class="tt-note">始终施放：每次施法前预载；正蓝耗不扣。</div>';
+    if (node.note) extra += '<div class="tt-note">' + esc(node.note) + '</div>';
+    var desc = (spell.description || "").split("\n")[0];
+    if (desc.length > 110) desc = desc.slice(0, 110) + "…";
+    return '<div class="tt-title">' + esc(spell.name) + (node.isSimplified ? ' <span style="color:#9fb2b4">≈</span>' : '') + '</div>' +
+      '<div class="tt-sub">' + esc(spell.type) + ' · ' + esc(spell.id) + (node.isCopy ? ' · 复制' : '') + '</div>' +
+      lines +
+      (desc ? '<div class="tt-desc">' + esc(desc) + '</div>' : '') + extra;
+  }
+
+  function showTooltip(html, event) {
+    el.tooltip.innerHTML = html;
+    el.tooltip.classList.remove("hidden");
+    if (event) positionTooltip(event.clientX, event.clientY);
+  }
+  function hideTooltip() {
+    if (el.tooltip) el.tooltip.classList.add("hidden");
+  }
+  function positionTooltip(x, y) {
+    var rect = el.tooltip.getBoundingClientRect();
+    var px = x + 16;
+    var py = y + 16;
+    if (px + rect.width > window.innerWidth - 8) px = x - rect.width - 14;
+    if (py + rect.height > window.innerHeight - 8) py = y - rect.height - 14;
+    el.tooltip.style.left = Math.max(6, px) + "px";
+    el.tooltip.style.top = Math.max(6, py) + "px";
+  }
+
+  function spellDelayText(d) {
+    if (!d || !d.raw) return "—";
+    if (d.set) return "设为 " + fmtNum(d.seconds, 2) + "s";
+    return (d.seconds > 0 ? "+" : "") + fmtNum(d.seconds, 2) + "s";
+  }
+
+  // ---------------- modal ----------------
+  function openSpellModal(spellId, source) {
+    var spell = getSpell(spellId);
+    if (!spell) return;
+    state.modalSpellId = spellId;
+    state.modalSource = source || null;
+    var cls = spell._cls || {};
+    var tc = typeClass(spell.type);
+
+    var tags = [];
+    tags.push('<span class="modal-tag gold">' + esc(spell.type) + '</span>');
+    if (cls.triggerKind) tags.push('<span class="modal-tag red">' + esc(TRIGGER_LABEL[cls.triggerKind] || "触发") + '</span>');
+    if (cls.copyKind) tags.push('<span class="modal-tag purple">' + esc(COPY_LABEL[cls.copyKind] || "复制") + '</span>');
+    if (spell.type === "多重释放" && cls.effectiveDraw > 0) tags.push('<span class="modal-tag">多重施放 ×' + cls.effectiveDraw + '</span>');
+    if (cls.addTrigger) tags.push('<span class="modal-tag red">追加触发</span>');
+    if (cls.divide) tags.push('<span class="modal-tag purple">一分为' + cls.divide + '</span>');
+    if (cls.isReset) tags.push('<span class="modal-tag">魔杖刷新</span>');
+    if (cls.isBurstX) tags.push('<span class="modal-tag">穷尽施法</span>');
+    if (cls.isCondition) tags.push('<span class="modal-tag purple">条件</span>');
+    if (cls.isRandom) tags.push('<span class="modal-tag">随机</span>');
+    if (cls.simplified) tags.push('<span class="modal-tag">≈ 模拟简化</span>');
+
+    el.modalHead.innerHTML =
+      '<div class="modal-icon ' + tc + '"><img src="assets/icons/' + spell.id + '.png" alt=""></div>' +
+      '<div class="modal-title"><h3 id="modal-title">' + esc(spell.name) + '</h3>' +
+      '<div class="modal-sub">' + esc(spell.nameEn || "") + ' · ' + esc(spell.id) + ' · ' +
+      '<span class="type-label">' + esc(spell.type) + '</span></div></div>';
+
+    var dmg = damageSummary(spell);
+    var body = "";
+    body += '<div class="modal-tags">' + tags.join("") + "</div>";
+    body += useEditorHtml(spell, source);
+    body += '<div class="detail-grid">' +
+      detailItem("蓝耗", fmtNum(spell.mana, 1)) +
+      detailItem("使用次数", useCountText(spell), "spell-detail-uses") +
+      detailItem("抽取数", String(spell.draw || 0)) +
+      detailItem("基础价格", fmtNum(spell.price, 0)) +
+      detailItem("施放延迟", spellDelayText(spell.castDelay)) +
+      detailItem("充能延迟", spellDelayText(spell.rechargeDelay)) +
+      detailItem("散射修正", (spell.spreadMod ? (spell.spreadMod > 0 ? "+" : "") + fmtNum(spell.spreadMod, 2) + "°" : "—")) +
+      detailItem("投射物散射", (spell.spread ? fmtNum(spell.spread, 2) + "°" : "—")) +
+      detailItem("速度修正", (spell.speedMod == null ? "—" : "×" + fmtNum(spell.speedMod, 2))) +
+      detailItem("存在时间", (spell.lifetime == null ? "—" : spell.lifetime + " 帧")) +
+      detailItem("最大时限", (spell.lifetimelimit == null ? "—" : spell.lifetimelimit + " 帧")) +
+      detailItem("伤害", dmg || "无直接伤害") +
+      "</div>";
+    body += '<div class="modal-desc">' + (spell.description ? esc(spell.description) : "（暂无描述）") + "</div>";
+    if (spell.effect) body += '<div class="modal-desc" style="border-left-color:#78b7ff;color:#9db9bb">内部效果数据：' + esc(spell.effect) + "</div>";
+    body += '<div class="rules" style="font-size:11px;color:#7f9a9c">数据来源：中文 Noita Wiki 法术数据模块（2026-12-21 快照）。该法术在模拟器中的分支规则见「模拟规则」。</div>';
+    el.modalBody.innerHTML = body;
+
+    var foot = '<button class="btn ghost" data-modal-close="1">关闭</button>';
+    if (source && source.source === "deck") {
+      foot += '<button class="btn" data-modal-action="remove-deck">从法杖移除</button>';
+    } else if (source && source.source === "always") {
+      foot += '<button class="btn" data-modal-action="remove-always">从始终施放移除</button>';
+    } else {
+      if (state.alwaysCast.indexOf(null) >= 0) {
+        foot += '<button class="btn" data-modal-action="add-always">加入始终施放</button>';
+      }
+      foot += '<button class="btn primary" data-modal-action="add-deck">加入法杖</button>';
+    }
+    el.modalFoot.innerHTML = foot;
+    el.modalBackdrop.classList.remove("hidden");
+    hideTooltip();
+  }
+
+  function detailItem(label, value, id) {
+    return '<div class="detail-item"><span class="detail-label">' + esc(label) + '</span><span class="detail-value"' +
+      (id ? ' id="' + esc(id) + '"' : "") + '>' + esc(value) + '</span></div>';
+  }
+
+  function damageSummary(spell) {
+    var labels = {
+      impact: "投射物", explosion: "爆炸", fire: "火焰", ice: "冰冻", electric: "雷电",
+      drill: "穿凿", slice: "切割", melee: "近战", healing: "治疗", holy: "神圣"
+    };
+    var parts = [];
+    Object.keys(spell.damage || {}).forEach(function (k) {
+      var v = spell.damage[k];
+      if (v) parts.push((labels[k] || k) + " " + fmtNum(v, 2));
+    });
+    return parts.join(" / ");
+  }
+
+  function aggregateDpsSources(dps) {
+    var map = {};
+    (dps.sources || []).forEach(function (s) {
+      if (!(s.expectedDamage > 0)) return;
+      var key = [s.spellId, s.isPayload ? "payload" : "direct", String(s.critChancePercent)].join("|");
+      if (!map[key]) {
+        map[key] = {
+          name: s.name,
+          spellId: s.spellId,
+          isPayload: !!s.isPayload,
+          critChancePercent: s.critChancePercent,
+          statusCritApplied: !!s.statusCritApplied,
+          sourceCount: 0,
+          projectiles: 0,
+          expectedDamage: 0
+        };
+      }
+      var rec = map[key];
+      rec.sourceCount++;
+      rec.projectiles += s.projectiles || 1;
+      rec.expectedDamage += s.expectedDamage;
+      if (s.statusCritApplied) rec.statusCritApplied = true;
+    });
+    return Object.keys(map).map(function (k) { return map[k]; }).sort(function (a, b) {
+      return b.expectedDamage - a.expectedDamage;
+    });
+  }
+
+  function openDpsModal() {
+    var d = state.dps;
+    state.modalSpellId = null;
+    state.modalSource = null;
+    el.modalHead.innerHTML =
+      '<div class="modal-icon" style="--type-color:#f0c75e"><img src="assets/wands/wand1.png" alt=""></div>' +
+      '<div class="modal-title"><h3 id="modal-title">DPS 估算明细</h3>' +
+      '<div class="modal-sub">Damage per second · 当前一轮模拟 · 含暴击期望</div></div>';
+    if (!d || !d.hasCasts) {
+      el.modalBody.innerHTML = '<div class="rules"><p>当前还没有可用的施法结果，无法计算 DPS。先向法杖中填入法术。</p></div>';
+      el.modalFoot.innerHTML = '<button class="btn ghost" data-modal-close="1">关闭</button>';
+      el.modalBackdrop.classList.remove("hidden");
+      hideTooltip();
+      return;
+    }
+
+    var typeLabels = (window.NoitaDps && window.NoitaDps.DAMAGE_TYPE_LABEL) || {};
+    var heroItem = function (label, value) {
+      return '<span class="dps-hero-item"><span>' + esc(label) + '</span><strong>' + esc(value) + '</strong></span>';
+    };
+    var card = function (value, label) {
+      return '<div class="summary-card"><span class="summary-num">' + value + '</span><span class="summary-label">' + esc(label) + '</span></div>';
+    };
+    var tags = '<span class="modal-tag gold">Damage per second</span>' +
+      '<span class="modal-tag">单目标</span>' +
+      '<span class="modal-tag">含暴击期望</span>' +
+      (d.statusCritApplied ? '<span class="modal-tag red">包含状态暴击</span>' : '') +
+      '<span class="modal-tag">种子 ' + esc(String(state.seed)) + '</span>';
+    var body = '<div class="modal-tags">' + tags + '</div>';
+    body += '<div class="dps-detail-hero">' +
+      heroItem("期望 DPS", fmtDpsNumber(d.expectedDps)) +
+      heroItem("无暴击 DPS", fmtDpsNumber(d.baseDps)) +
+      heroItem("暴击期望", d.totalBaseDamage > 0 ? "×" + fmtNum(d.critFactor, 2) : "—") +
+      '</div>';
+    body += '<div class="summary-grid dps-detail-summary">' +
+      card(esc(fmtDpsNumber(d.totalExpectedDamage)), "本轮期望伤害") +
+      card(esc(fmtDpsNumber(d.totalBaseDamage)), "无暴击伤害") +
+      card(esc(fmtDpsNumber(d.totalExpectedDamage - d.totalBaseDamage)), "暴击贡献") +
+      card(fmtNum(d.timeSeconds, 2) + '<span class="summary-unit">s</span>', "本轮耗时") +
+      card(String(d.castCount), "施法次数") +
+      card(esc(fmtDpsNumber(d.perCastExpectedDamage)), "每次施法期望") +
+      '</div>';
+
+    var typeKeys = Object.keys(d.byTypeExpected || {}).filter(function (k) {
+      return d.byTypeExpected[k] > 0;
+    }).sort(function (a, b) { return d.byTypeExpected[b] - d.byTypeExpected[a]; });
+    var typeRows = typeKeys.length ? typeKeys.map(function (key) {
+      return '<div class="dps-type-row"><span>' + esc(typeLabels[key] || key) + '</span><b>' +
+        esc(fmtDpsNumber(d.byTypeExpected[key])) + '</b></div>';
+    }).join("") : '<div class="dps-type-row"><span>没有可计伤害的投射物</span><b>0</b></div>';
+    body += '<h4 class="dps-section-title">伤害类型（期望）</h4><div class="dps-detail-list">' + typeRows + '</div>';
+
+    var sourceRows = aggregateDpsSources(d);
+    var shown = sourceRows.slice(0, 12);
+    var sourceHtml = shown.map(function (s) {
+      var small = [];
+      small.push(s.isPayload ? "触发载荷" : "直接");
+      small.push(s.projectiles + " 投射物");
+      small.push("暴击 " + fmtNum(s.critChancePercent, 1) + "%");
+      if (s.statusCritApplied) small.push("含状态暴击");
+      return '<div class="dps-source-row"><span>' + esc(s.name) +
+        (s.sourceCount > 1 ? " ×" + s.sourceCount : "") +
+        ' <small>' + esc(small.join(" · ")) + '</small></span><b>' +
+        esc(fmtDpsNumber(s.expectedDamage)) + '</b></div>';
+    }).join("");
+    if (sourceRows.length > shown.length) {
+      var rest = sourceRows.slice(shown.length);
+      var restDamage = rest.reduce(function (sum, s) { return sum + s.expectedDamage; }, 0);
+      sourceHtml += '<div class="dps-source-row"><span>另有 ' + rest.length + ' 类伤害来源</span><b>' +
+        esc(fmtDpsNumber(restDamage)) + '</b></div>';
+    }
+    if (!sourceHtml) sourceHtml = '<div class="dps-source-row"><span>当前没有可计伤害的投射物</span><b>0</b></div>';
+    body += '<h4 class="dps-section-title">伤害来源</h4><div class="dps-detail-list">' + sourceHtml + '</div>';
+    if (d.payloadExpectedDamage > 0) {
+      body += '<p class="dps-detail-note">直接伤害 ' + esc(fmtDpsNumber(d.directExpectedDamage)) +
+        ' · 触发载荷 ' + esc(fmtDpsNumber(d.payloadExpectedDamage)) +
+        '（触发载荷按成功触发计入；储存载荷不计）</p>';
+    }
+
+    body += '<div class="rules">' +
+      '<h4>口径与限制</h4><ul>' +
+      '<li><b>DPS = 本轮期望伤害 ÷ 本轮耗时。</b>本轮耗时取当前模拟的「至下次可施放」时间；含施放延迟与充能。</li>' +
+      '<li>伤害来自当前模拟树中实际执行的投射物、静态投射物和有伤害的实用法术；投射修正/一分为多的伤害按同一施法块内的每颗投射物累加，始终施放也计入。储存载荷（空心蛋）不是自动触发的，不计入即时 DPS。</li>' +
+      '<li>暴击率来自法术自身的 crit、同施法块内的暴击增强，以及同块内带对应材料/轨迹时的状态暴击。暴击期望按 Wiki 规则：≤100% 时为 1+4×暴击率，>100% 时为 5×暴击率；100% 暴击为 5 倍。</li>' +
+      '<li>不计算：目标抗性、暴击抗性、爆炸范围与衰减、穿透/反弹/多段命中、持续每帧伤害、角色染血、天赋、额外修正、目标已有状态等。默认单目标、全部投射物命中。</li>' +
+      '<li>每轮从满蓝开始；不判断连续多轮时蓝量或使用次数是否可持续。模拟树被截断/近似时，结果同样只能作为估算。</li>' +
+      '</ul></div>';
+    if (d.notes && d.notes.length) {
+      body += '<div class="rules"><h4>本次提示</h4><ul>' + d.notes.map(function (n) {
+        return '<li>' + esc(n) + '</li>';
+      }).join("") + '</ul></div>';
+    }
+
+    el.modalBody.innerHTML = body;
+    el.modalFoot.innerHTML = '<button class="btn ghost" data-modal-close="1">关闭</button>';
+    el.modalBackdrop.classList.remove("hidden");
+    hideTooltip();
+  }
+
+  function openRulesModal() {
+    state.modalSpellId = null;
+    state.modalSource = null;
+    el.modalHead.innerHTML =
+      '<div class="modal-icon" style="--type-color:#f0c75e"><img src="assets/wands/wand1.png" alt=""></div>' +
+      '<div class="modal-title"><h3 id="modal-title">模拟规则与简化说明</h3>' +
+      '<div class="modal-sub">Noita Wand Preload Lab · 一轮施法 · 基于中文 Noita Wiki</div></div>';
+    el.modalBody.innerHTML =
+      '<div class="rules">' +
+      '<h4>1. 这里的“一轮施法”</h4>' +
+      '<p>从当前牌库开始（乱序杖会先用种子洗牌），依次施放，直到牌库耗尽、发生回绕、出现魔杖刷新，或因无法支付/使用次数耗尽而终止。施法块之间会按施放延迟等待并恢复法力；最后一块的施放延迟与整轮充能同时倒计时。模拟默认从<b>满蓝</b>开始。</p>' +
+      '<h4>2. 图怎么读</h4>' +
+      '<ul>' +
+      '<li><span class="k">根节点</span>是法杖；金色圆点节点是<b>施法块</b>（每次点击施放一次）。</li>' +
+      '<li><span class="k">法术节点</span>的边框颜色代表类型：蓝=投射物，青=静态投射物，橙=投射修正，粉=多重释放，棕=材料，紫=其他，淡蓝=实用，绿=被动。</li>' +
+      '<li><span class="k">连线颜色</span>：金=施法/始终施放，蓝=普通抽取，绿=多重施放，红=触发/定时/失效载荷，橙=储存载荷（空心蛋），紫=复制/分裂。</li>' +
+      '<li>边上的数字是<b>该父节点下的抽取顺序</b>；“始终”“复制”“随机”“目标”等是特殊关系。</li>' +
+      '<li>≈ 表示该节点包含本模拟器的可解释简化；悬停或点击可看详情。</li>' +
+      '</ul>' +
+      '<h4>3. 数值口径</h4>' +
+      '<ul>' +
+      '<li><span class="k">施放延迟（首块）</span> = 法杖基础施放延迟 + 根施法块内直接法术的施放延迟修正；触发载荷块不参与施放延迟。</li>' +
+      '<li><span class="k">充能时间（本轮合计）</span> = 法杖基础充能时间 + 本轮所有实际执行法术的充能修正；触发载荷、始终施放也会累计。刷新环时跳过充能。</li>' +
+      '<li><span class="k">散射</span> = 法杖基础散射 + 对应施法块内法术的散射修正；不包含投射物自身的散布角。</li>' +
+      '<li>实际施放间隔最低按 1 帧（1/60 秒）计算；链锯的“把施放延迟设为 0”按顺序生效。</li>' +
+      '<li>若一次施法没有生成任何投射物/静态投射物/材料，则该次施法不应用施放延迟，只应用充能时间。本模拟器按施法块中出现的法术类型判断，可能有少量近似。</li>' +
+      '<li>法力：预载时按顺序扣蓝；蓝不足或使用次数为 0 时按“无效抽取”跳过（不消耗抽取数）；蓝耗为负的法术可回蓝；预载结束削去超出上限的部分。</li>' +
+      '<li><span class="k">使用次数修改</span>：右键任意法术打开详情，在“使用次数调整”里可将有限次数法术的起始剩余次数设为 0–上限；若该法术可被无限法术天赋影响，还可设为 ∞。修改按法术 ID 作用于当前法杖里的所有同名法术（填充槽与始终施放），不是只改当前这一张牌；0 次会按无效抽取跳过，∞ 表示模拟无限法术天赋生效且不消耗次数。加载法杖库/示例或清空法杖会恢复默认次数，撤销载入会恢复载入前的次数设置。</li>' +
+      '</ul>' +
+      '<h4>4. 已实现 / 部分实现</h4>' +
+      '<ul>' +
+      '<li><b>已实现：</b>牌库/手牌/弃牌堆、预载抽取、回绕、始终施放、多重施放、修正、触发/定时/失效触发、延迟施放、储存空心蛋、链锯设延迟、法力与次数、施法延迟/充能/散射统计、乱序洗牌种子。</li>' +
+      '<li><b>部分实现（≈）：</b>阿尔法/伽马/陶/缪/斐/西格玛/欧米伽、法术复制、随机复制、随机法术/投射物/静态投射物、泽塔、追加触发/定时/失效触发、一分为多、穷尽施法、刷新环、条件法术。</li>' +
+      '<li>对于复制体，本模拟器通常不扣蓝、不扣使用次数、不累加时序；批量复制（缪/斐/西格玛/欧米伽等）不再展开复制体自身的后续抽取，以免树无限膨胀。</li>' +
+      '<li>追加触发按“目标 + 1 抽载荷”近似展开；一分为多按“目标 + N-1 个复制体”近似；刷新环视为本轮立即结束并跳过充能（不会模拟其后的再次装填/连续刷新）。</li>' +
+      '<li>条件法术（IF_*）默认按“可执行”处理，不根据血量/敌人/投射物数量求值。</li>' +
+      '</ul>' +
+      '<h4>5. 未模拟</h4>' +
+      '<ul>' +
+      '<li>粒子碰撞、命中判定、暴击、伤害类型/抗性、材料反应、爆炸范围、投射物飞行时间、敌人与地形等战斗结果。</li>' +
+      '<li>法杖等级/生成、法术商店、天赋、圣山等游戏进程内容；这些由“Noita 机制笔记”另行记录。次数设为 ∞ 只是直接模拟“无限法术”天赋对可受影响法术的结果，不检查天赋是否已获取。</li>' +
+      '</ul>' +
+      '<h4>6. 限制</h4>' +
+      '<ul>' +
+      '<li>节点上限 ' + Sim.CONFIG.maxNodes + '、施法上限 ' + Sim.CONFIG.maxCasts + '、嵌套深度上限 ' + Sim.CONFIG.maxDepth + '、每次施法回绕上限 ' + Sim.CONFIG.maxWrapsPerCast + '；超出会截断并提示。</li>' +
+      '<li>随机/洗牌使用确定性种子（右侧“洗牌种子”），同种子结果可复现。</li>' +
+      '</ul>' +
+      '<h4>7. 法杖库</h4>' +
+      '<p>顶栏「法杖库」打开的是一个独立注释界面，当前共 <b>' + WAND_BUILDS.length + '</b> 套：<b>' + WAND_CURATED.length + '</b> 套带精讲注释的成熟配方，以及 <b>' + WAND_FORMULAS.length + '</b> 条从中文 Wiki 页面 Wand / Wand2 模板自动整理的公式，覆盖输出、高伤、机动、传送、跃迁、机制与终局。左侧可按分类和「Wiki 来源」筛选，搜索支持页面名、法术名与关键词。点击条目会把配方与法杖数值<b>自动装填</b>到主界面，右侧显示来源、配方与 Wiki 说明；可关闭后查看装填结果，也可用「撤销载入」逐步恢复。自动整理条目附页面模板说明摘要；复杂公式可能被引擎近似或截断。装填会把所有法术的次数恢复默认，并在发生覆盖时提示；撤销载入会连同次数设置一起恢复。多数演示杖沿用 Wiki 的 5000 蓝 / 2500 回蓝数值，真实法杖请按自己的数值编辑。</p>' +
+      '<h4>8. 数据与来源</h4>' +
+      '<p>法术名称、描述、蓝耗、抽取数、施放延迟、充能延迟、图标等来自中文 Noita Wiki 的 <code>Module:DataQuery/Spells</code> 与汉化数据模块，快照日期 2026-12-21。法杖库的精讲配方与自动整理的 Wiki 公式来自本地 Wiki 页面快照，覆盖 40 余个攻略、法术、机制与结局页面；自动整理会过滤数值范围、施放数“任意”、空牌库和与精讲重复的模板，合并重复公式的来源。Wiki 内容遵循 CC BY-NC-SA 3.0；本项目仅用于个人学习与离线查阅。</p>' +
+      '<h4>9. 多选、复制粘贴与删除</h4>' +
+      '<ul>' +
+      '<li>单击法术库或填充槽里的法术可选中一张；按住 Ctrl（Mac 为 ⌘）点击可加入或移除多选。点击其他法术只选中它，点击空白处、切换搜索/分类或按 Esc 取消选择。</li>' +
+      '<li>Ctrl+C 复制所选法术；Ctrl+V 把复制内容追加到填充槽末尾并选中新卡。</li>' +
+      '<li>选中填充槽中的法术后按 Delete 可批量删除；法术库是固定资料库，不能删除其中的选择，按 Delete 会提示。</li>' +
+      '<li>从法术库复制时按法术库当前显示顺序粘贴；从填充槽复制时按槽位顺序粘贴。填充槽里的重复法术按实例分别复制。</li>' +
+      '<li>剪贴板是当前页面内部状态：加载示例、法杖库配方或撤销载入会清空选择，但剪贴板保留；刷新页面后剪贴板清空。</li>' +
+      '<li>输入框聚焦，或详情/规则弹窗、顶栏「法杖库」打开时，不拦截浏览器自带的 Ctrl+C/V 和 Delete；始终施放槽和预载树节点不参与多选。</li>' +
+      '<li>填充槽面板的「清空槽」会同时清空填充槽与始终施放槽中的全部法术；顶栏「清空法杖」还会恢复使用次数默认值。</li>' +
+      '</ul>' +
+      '<h4>10. DPS 估算</h4>' +
+      '<ul>' +
+      '<li>法杖初始数值面板底部显示 DPS 估算。DPS = 本轮期望伤害 ÷ 本轮耗时；本轮耗时取右侧的「总耗时（至下次可施放）」，包含施放延迟与充能。点击「明细」可查看伤害类型与来源。</li>' +
+      '<li>只统计当前模拟树中实际执行的投射物、静态投射物和有伤害的实用法术；投射修正与一分为多的伤害按同一施法块内的每颗投射物累加，始终施放也计入，复制体和随机法术按模拟树中的实际展开计入。储存载荷（如召唤空心蛋）不是自动触发的，不计入即时 DPS。</li>' +
+      '<li>暴击按期望值计算：总暴击率≤100% 时为 1+4×暴击率，>100% 时为 5×暴击率（100% 暴击为 5 倍）。总暴击率来自该投射物自身的暴击率、同施法块内的暴击率修正，以及同块内有对应材料/轨迹时的状态暴击（潮湿/油污/染血/燃烧）。</li>' +
+      '<li>不计算目标抗性、暴击抗性、爆炸范围与衰减、穿透/反弹/多段命中、持续每帧伤害、角色染血、天赋、额外修正和目标已有状态；默认单目标、全部投射物命中。穿透、链锯、光束等多段法术按数据中的单次伤害估算。</li>' +
+      '<li>模拟每轮从满蓝开始；DPS 不判断连续多轮时蓝量或使用次数是否可持续，也不判断储存载荷被主动触发后的输出。模拟树被截断或包含简化展开时，DPS 只能作为估算。</li>' +
+      '</ul>' +
+      '</div>';
+    el.modalFoot.innerHTML = '<button class="btn ghost" data-modal-close="1">知道了</button>';
+    el.modalBackdrop.classList.remove("hidden");
+    hideTooltip();
+  }
+
+  function closeModal() {
+    el.modalBackdrop.classList.add("hidden");
+    state.modalSpellId = null;
+    state.modalSource = null;
+    hideTooltip();
+  }
+
+  function bindModal() {
+    el.modalBackdrop.addEventListener("click", function (e) {
+      if (e.target === el.modalBackdrop) closeModal();
+    });
+    el.modalClose.addEventListener("click", closeModal);
+    el.modalFoot.addEventListener("click", function (e) {
+      var action = e.target.closest ? e.target.closest("[data-modal-action]") : null;
+      if (action) {
+        var name = action.dataset.modalAction;
+        var id = state.modalSpellId;
+        var src = state.modalSource;
+        if (name === "add-deck" && id) {
+          addCardToDeck(id);
+          closeModal();
+          showToast("已加入法杖");
+        } else if (name === "add-always" && id) {
+          var ok = addAlwaysCast(id);
+          closeModal();
+          if (ok) showToast("已加入始终施放");
+        } else if (name === "remove-deck" && src && src.source === "deck") {
+          removeDeckAt(src.index);
+          closeModal();
+          showToast("已从法杖移除");
+        } else if (name === "remove-always" && src && src.source === "always") {
+          removeAlwaysAt(src.index);
+          closeModal();
+          showToast("已从始终施放移除");
+        }
+        return;
+      }
+      if (e.target.closest && e.target.closest("[data-modal-close]")) closeModal();
+    });
+  }
+
+  // ---------------- wand library ----------------
+  function wandCategories() {
+    var out = ["全部"];
+    WAND_CATEGORY_ORDER.forEach(function (cat) {
+      if (WAND_BUILDS.some(function (b) { return b.category === cat; })) out.push(cat);
+    });
+    WAND_BUILDS.forEach(function (b) {
+      if (out.indexOf(b.category) < 0) out.push(b.category);
+    });
+    return out;
+  }
+
+  function wandSourcePages() {
+    var pages = [];
+    var counts = {};
+    WAND_BUILDS.forEach(function (b) {
+      var touched = {};
+      if (b.source && b.source.page) touched[b.source.page] = true;
+      (b.refs || []).forEach(function (r) { if (r && r.page) touched[r.page] = true; });
+      Object.keys(touched).forEach(function (p) {
+        if (pages.indexOf(p) < 0) pages.push(p);
+        counts[p] = (counts[p] || 0) + 1;
+      });
+    });
+    pages.sort(function (a, b) { return a.localeCompare(b, "zh-CN"); });
+    return { pages: pages, counts: counts };
+  }
+
+  function buildTouchesSource(build, page) {
+    if (!page || page === "全部") return true;
+    if (build.source && build.source.page === page) return true;
+    return (build.refs || []).some(function (ref) { return ref && ref.page === page; });
+  }
+
+  function renderWandbookSources() {
+    if (!el.wandbookSource) return;
+    var info = wandSourcePages();
+    var html = '<option value="全部">全部来源（' + WAND_BUILDS.length + '）</option>';
+    info.pages.forEach(function (page) {
+      html += '<option value="' + esc(page) + '">' + esc(page) + '（' + (info.counts[page] || 0) + '）</option>';
+    });
+    el.wandbookSource.innerHTML = html;
+    el.wandbookSource.value = state.wandbook.sourcePage || "全部";
+  }
+
+  function difficultyDots(n) {
+    n = clamp(Math.round(Number(n) || 1), 1, 5);
+    var s = "";
+    for (var i = 0; i < 5; i++) s += i < n ? "●" : "○";
+    return s;
+  }
+
+  function wikiUrl(page) {
+    return "https://noita.wiki.gg/zh/wiki/" + String(page || "").split("/").map(encodeURIComponent).join("/");
+  }
+
+  function wandBuildSearchText(build) {
+    var parts = [build.id, build.name, build.subtitle, build.category, build.difficultyLabel, build.skin];
+    (build.tags || []).forEach(function (t) { parts.push(t); });
+    (build.keywords || []).forEach(function (t) { parts.push(t); });
+    (build.deck || []).concat(build.alwaysCast || []).forEach(function (id) {
+      var s = getSpell(id);
+      if (s) parts.push(s.name, s.nameEn, s.id);
+      else parts.push(id);
+    });
+    if (build.source) parts.push(build.source.page, build.source.section);
+    (build.refs || []).forEach(function (r) { parts.push(r.page, r.section); });
+    return parts.filter(Boolean).join(" ").toLowerCase();
+  }
+
+  function snapWandState() {
+    return {
+      wand: JSON.parse(JSON.stringify(state.wand)),
+      deck: deckIds(),
+      alwaysCast: state.alwaysCast.slice(),
+      useOverrides: cloneUseOverrides(state.useOverrides),
+      seed: state.seed,
+      skinIndex: state.skinIndex,
+      autoFit: !!state.autoFit,
+      view: { scale: state.view.scale, x: state.view.x, y: state.view.y }
+    };
+  }
+
+  function restoreWandSnapshot(snap) {
+    if (!snap) return;
+    clearMultiSelection();
+    state.wand = JSON.parse(JSON.stringify(snap.wand || state.wand));
+    state.deck = (snap.deck || []).filter(function (id) { return !!getSpell(id); }).map(function (id) {
+      return { uid: state.nextUid++, id: id };
+    });
+    state.alwaysCast = [null, null, null, null];
+    (snap.alwaysCast || []).forEach(function (id, i) {
+      if (i < 4 && id) state.alwaysCast[i] = id;
+    });
+    state.useOverrides = cloneUseOverrides(snap.useOverrides);
+    state.seed = snap.seed == null ? 1337 : snap.seed;
+    state.skinIndex = (typeof snap.skinIndex === "number" && WAND_SKINS[snap.skinIndex]) ? snap.skinIndex : 0;
+    state.autoFit = snap.autoFit !== false;
+    state.view = (snap.view && typeof snap.view.scale === "number")
+      ? { scale: snap.view.scale, x: snap.view.x, y: snap.view.y }
+      : { scale: 1, x: 0, y: 0 };
+    if (el.toggleAutoFit) el.toggleAutoFit.checked = state.autoFit;
+    if (el.seedInput) el.seedInput.value = state.seed;
+    syncInputsFromState();
+    refreshLibraryUses();
+    renderDeckAndAlways();
+    updateNow();
+  }
+
+  function updateUndoButton() {
+    if (!el.btnUndoLoad) return;
+    var n = state.wandbook.undoStack.length;
+    el.btnUndoLoad.classList.toggle("hidden", n === 0);
+    el.btnUndoLoad.title = n > 0
+      ? "撤销上一次从法杖库载入的法杖（可撤销 " + n + " 步）"
+      : "撤销上一次从法杖库载入的法杖";
+  }
+
+  function pushUndoSnapshot() {
+    state.wandbook.undoStack.push(snapWandState());
+    if (state.wandbook.undoStack.length > 12) state.wandbook.undoStack.shift();
+    updateUndoButton();
+  }
+
+  function clearUndoStack() {
+    state.wandbook.undoStack = [];
+    updateUndoButton();
+  }
+
+  function undoLastBuildLoad(closeLibrary) {
+    if (!state.wandbook.undoStack.length) return;
+    var snap = state.wandbook.undoStack.pop();
+    restoreWandSnapshot(snap);
+    updateUndoButton();
+    if (closeLibrary && state.wandbook.open) closeWandbook();
+    showToast("已撤销上一次载入");
+  }
+
+  function renderWandbookCats() {
+    var cats = wandCategories();
+    var counts = {};
+    counts["全部"] = WAND_BUILDS.length;
+    WAND_BUILDS.forEach(function (b) { counts[b.category] = (counts[b.category] || 0) + 1; });
+    var html = "";
+    cats.forEach(function (cat) {
+      var active = state.wandbook.category === cat;
+      html += '<button type="button" class="book-cat' + (active ? " active" : "") +
+        '" data-category="' + esc(cat) + '" aria-pressed="' + (active ? "true" : "false") + '">' +
+        esc(cat) + '<span>' + (counts[cat] || 0) + "</span></button>";
+    });
+    el.wandbookCats.innerHTML = html;
+  }
+
+  function renderWandbookList() {
+    if (!el.wandbookList) return;
+    var q = state.wandbook.query.trim().toLowerCase();
+    var cat = state.wandbook.category;
+    var page = state.wandbook.sourcePage || "全部";
+    var hits = WAND_BUILDS.filter(function (b) {
+      if (cat !== "全部" && b.category !== cat) return false;
+      if (!buildTouchesSource(b, page)) return false;
+      if (q && wandBuildSearchText(b).indexOf(q) < 0) return false;
+      return true;
+    });
+    if (el.wandbookListCount) el.wandbookListCount.textContent = hits.length + " 套";
+    if (!hits.length) {
+      el.wandbookList.innerHTML = '<div class="book-list-empty">没有匹配的法杖。<br>试试清空搜索、切换分类或来源。</div>';
+      return;
+    }
+    var html = "";
+    hits.forEach(function (build) {
+      var selected = state.wandbook.selectedId === build.id;
+      var loaded = selected && state.wandbook.loadedAny;
+      var catClass = WAND_CATEGORY_CLASS[build.category] || "";
+      html += '<button type="button" class="book-item' + (selected ? " selected" : "") +
+        '" data-build-id="' + esc(build.id) + '" title="' + esc(build.name + " · " + (build.source ? build.source.page : "")) + '">' +
+        '<span class="book-item-thumb"><img src="assets/wands/' + esc(build.skin || "wand1.png") + '" alt=""></span>' +
+        '<span class="book-item-main">' +
+          '<span class="book-item-top"><span class="book-item-name">' + esc(build.name) + '</span>' +
+          '<span class="book-item-cat ' + catClass + '">' + esc(build.category) + '</span></span>' +
+          '<span class="book-item-sub">' + esc(build.subtitle || "") + '</span>' +
+          '<span class="book-item-meta"><span class="difficulty">' + difficultyDots(build.difficulty) + '</span>' +
+          '<span>' + esc(build.difficultyLabel || "") + '</span><span>' + build.deck.length + ' 法术</span>' +
+          (loaded ? '<span class="loaded-dot">● 已装填</span>' : '') + '</span>' +
+        '</span></button>';
+    });
+    el.wandbookList.innerHTML = html;
+  }
+
+  function buildFormulaChips(ids) {
+    return (ids || []).map(function (id, index) {
+      var spell = getSpell(id);
+      if (!spell) {
+        return '<span class="formula-chip"><span class="chip-name">' + esc(id) + '</span></span>';
+      }
+      var title = spell.name + " · " + spell.type + " · " + spell.mana + " 蓝" +
+        (spell.uses == null ? "" : " · 使用次数 " + useCountText(spell));
+      return '<span class="formula-chip ' + typeClass(spell.type) + '" title="' + esc(title) + '">' +
+        '<span class="chip-index">' + (index + 1) + '</span>' +
+        '<img src="assets/icons/' + spell.id + '.png" alt="">' +
+        '<span class="chip-name">' + esc(spell.name) + '</span></span>';
+    }).join("");
+  }
+
+  function renderWandbookSource(build) {
+    var rows = [];
+    function addSource(src) {
+      if (!src || !src.page) return;
+      var link = '<a href="' + esc(wikiUrl(src.page)) + '" target="_blank" rel="noreferrer noopener">' + esc(src.page) + '</a>';
+      if (src.section) link += '<span class="source-sep">·</span>' + esc(src.section);
+      rows.push(link);
+    }
+    addSource(build.source);
+    (build.refs || []).forEach(addSource);
+    if (!rows.length) return "";
+    return '<div class="book-source"><span class="source-label">Wiki 来源 · 离线注释 · 2026-12-21 快照</span>' +
+      rows.map(function (row) { return '<div>' + row + '</div>'; }).join("") +
+      '<div>点击链接可打开中文 Noita Wiki（需要联网）；注释已内置在本程序中。</div></div>';
+  }
+
+  function renderWandbookEmpty() {
+    el.wandbookNote.innerHTML =
+      '<div class="book-empty">' +
+        '<div class="book-empty-kicker">WAND FOUNDRY · WIKI FORMULAS</div>' +
+        '<h2>从一套 Wiki 编杖公式开始</h2>' +
+        '<p>这里收录了中文 Noita Wiki 的 <b>' + WAND_BUILDS.length + '</b> 套配方：<b>' + WAND_CURATED.length + '</b> 套带精讲注释的成熟配方，以及 <b>' + WAND_FORMULAS.length + '</b> 条从 Wiki 页面的 Wand / Wand2 模板自动整理的公式，覆盖输出、高伤、机动、传送、跃迁、机制与终局等页面。点击左侧任意一根法杖，它会被<b>立即装填到主界面</b>，右侧同时展开来源、配方和 Wiki 说明。</p>' +
+        '<div class="book-empty-grid">' +
+          '<div class="book-empty-card"><b>点击即装填</b><span>左侧条目就是载入按钮；不用先点“应用”。关闭本页即可在主界面看到对应的法杖与预载树。</span></div>' +
+          '<div class="book-empty-card"><b>可继续编辑</b><span>载入只是把数值和法术写入当前法杖；之后仍可拖拽、增删、改数值，继续做自己的变体。</span></div>' +
+          '<div class="book-empty-card"><b>撤销载入</b><span>每次载入都会压入撤销栈；顶栏出现“撤销载入”，可连续恢复到载入前的状态。</span></div>' +
+          '<div class="book-empty-card"><b>可按来源筛选</b><span>左侧搜索支持法术名、关键词和 Wiki 页面名；“Wiki 来源”下拉框可按攻略/法术页面筛选；模板说明和模拟器提示会显示在右侧。</span></div>' +
+        '</div>' +
+        '<p>大多数示例沿用 Wiki 的 <b>5000 蓝 / 2500 回蓝</b>演示数值，方便完整展示配方；真实法杖请按自己的数值编辑。精讲配方有完整编杖思路；自动整理公式附页面说明摘要。高级配方需要稀有的高阶法术；“跃迁”配方中的相位跳动、世界坐标、CBC 与换位都不会被本模拟器物理模拟。</p>' +
+        '<p>配方与结论按 2026-12-21 的中文 Wiki 页面快照整理。自动整理来源覆盖 40 余个攻略、法术、机制与结局页面；重复公式会合并来源，已有精讲配方优先，数值范围或施放数“任意”等不确定模板会被过滤。</p>' +
+        '<p><b>术语速查：</b>蓝球 = 额外法力；红表 = 缩减存在时间；小传/大传 = 小传送弹/传送魔弹；零时 = 归零；交换者 = 移形换位；复制轨迹 = 轨迹拉帕；相位 = 相位弧度；Dn = 一分为多；CBC = 相机绑定组件（离相机太远的生物会被暂时删除）。</p>' +
+      '</div>';
+    el.wandbookNote.scrollTop = 0;
+  }
+
+  function renderWandbookNote() {
+    var build = WAND_BUILD_BY_ID[state.wandbook.selectedId];
+    if (!build) {
+      renderWandbookEmpty();
+      return;
+    }
+    var sim = state.simulation;
+    var summaryLine = "已自动装填";
+    if (sim && sim.summary) {
+      summaryLine = sim.summary.castCount + " 次施法 · " + sim.summary.nodeCount + " 节点 · " +
+        fmtSecFromSeconds(sim.summary.totalTimeSeconds, 2) +
+        (sim.summary.truncated ? " · 已截断" : "");
+    }
+    var tags = (build.tags || []).map(function (t) {
+      return '<span class="book-tag">' + esc(t) + '</span>';
+    }).join("");
+    var alwaysIds = (build.alwaysCast || []).filter(Boolean);
+    var formula =
+      '<div class="book-formula">' +
+        '<div class="book-formula-head"><span>配方 · 从左到右</span><span>' + build.deck.length + ' 个法术</span></div>' +
+        '<div class="formula-row">' + buildFormulaChips(build.deck) + '</div>' +
+        (alwaysIds.length
+          ? '<div class="book-formula-head" style="margin-top:9px;margin-bottom:6px"><span>始终施放</span><span>' + alwaysIds.length + ' 个</span></div>' +
+            '<div class="formula-row">' + buildFormulaChips(alwaysIds) + '</div>'
+          : "") +
+        '<div class="formula-note">从左至右为牌库顺序；本程序容量为 ∞，原配方容量 ' + build.capacity + '。载入后可在主界面继续编辑全部数值与顺序。</div>' +
+      '</div>';
+    var hero =
+      '<div class="book-hero">' +
+        '<div class="book-hero-wand"><img src="assets/wands/' + esc(build.skin || "wand1.png") + '" alt=""></div>' +
+        '<div class="book-hero-main">' +
+          '<div class="book-hero-kicker">WAND FOUNDRY · ' + esc(build.category) + ' · ' + esc(build.difficultyLabel) + ' · 原容量 ' + build.capacity + '</div>' +
+          '<h3>' + esc(build.name) + '</h3>' +
+          '<p>' + esc(build.subtitle || "") + '</p>' +
+          '<div class="book-tags">' + tags + '</div>' +
+        '</div>' +
+        '<div class="book-load"><b>● 已自动装填</b><small>' + esc(summaryLine) + '</small></div>' +
+      '</div>';
+    var notes = '<div class="book-notes">' + (build.notes || "") + '</div>';
+    var source = renderWandbookSource(build);
+    el.wandbookNote.innerHTML = hero + formula + notes + source;
+    el.wandbookNote.scrollTop = 0;
+  }
+
+  function applyWandBuild(build) {
+    if (!build) return false;
+    var ids = (build.deck || []).concat((build.alwaysCast || []).filter(Boolean));
+    var missing = ids.filter(function (id) { return !getSpell(id); });
+    if (missing.length) {
+      showToast("这个配方含有未收录的法术：" + missing.join("、"));
+      return false;
+    }
+    var hadUseOverrides = Object.keys(state.useOverrides).length > 0;
+    pushUndoSnapshot();
+    var w = build.wand || {};
+    state.wand = {
+      name: w.name || build.name,
+      shuffle: !!w.shuffle,
+      spellsPerCast: Number(w.spellsPerCast) || 1,
+      castDelay: Number(w.castDelay) || 0,
+      rechargeTime: Number(w.rechargeTime) || 0,
+      manaMax: Number(w.manaMax) || 0,
+      manaCharge: Number(w.manaCharge) || 0,
+      spread: Number(w.spread) || 0
+    };
+    state.deck = (build.deck || []).map(function (id) {
+      return { uid: state.nextUid++, id: id };
+    });
+    state.alwaysCast = [null, null, null, null];
+    (build.alwaysCast || []).forEach(function (id, i) {
+      if (i < 4 && id) state.alwaysCast[i] = id;
+    });
+    state.useOverrides = {};
+    clearMultiSelection();
+    state.seed = build.seed == null ? 1337 : build.seed;
+    var skinIdx = WAND_SKINS.indexOf(build.skin || "");
+    state.skinIndex = skinIdx >= 0 ? skinIdx : 0;
+    state.autoFit = true;
+    state.view = { scale: 1, x: 0, y: 0 };
+    if (el.toggleAutoFit) el.toggleAutoFit.checked = true;
+    if (el.seedInput) el.seedInput.value = state.seed;
+    syncInputsFromState();
+    refreshLibraryUses();
+    renderDeckAndAlways();
+    state.wandbook.selectedId = build.id;
+    state.wandbook.loadedAny = true;
+    updateNow();
+    if (el.wandbookUndo) el.wandbookUndo.disabled = state.wandbook.undoStack.length === 0;
+    if (el.wandbookCloseView) el.wandbookCloseView.textContent = "查看装填结果";
+    renderWandbookList();
+    renderWandbookNote();
+    showToast("已装填：" + build.name + (hadUseOverrides ? "（法术次数已恢复默认）" : ""));
+    return true;
+  }
+
+  function selectWandBuild(id) {
+    var build = WAND_BUILD_BY_ID[id];
+    if (!build) return;
+    if (state.wandbook.selectedId === id && state.wandbook.loadedAny) {
+      renderWandbookNote();
+      return;
+    }
+    applyWandBuild(build);
+  }
+
+  function openWandbook() {
+    if (state.wandbook.open) return;
+    if (!WAND_BUILDS.length) {
+      showToast("法杖库数据未加载");
+      return;
+    }
+    if (!el.modalBackdrop.classList.contains("hidden")) closeModal();
+    hideTooltip();
+    clearDragState();
+    state.wandbook.open = true;
+    state.wandbook.selectedId = null;
+    state.wandbook.category = "全部";
+    state.wandbook.sourcePage = "全部";
+    state.wandbook.query = "";
+    state.wandbook.loadedAny = false;
+    el.wandbookSearch.value = "";
+    el.wandbookUndo.disabled = true;
+    el.wandbookCloseView.textContent = "返回主界面";
+    el.wandbookTotal.textContent = WAND_BUILDS.length + " 套";
+    renderWandbookSources();
+    renderWandbookCats();
+    renderWandbookList();
+    renderWandbookNote();
+    el.wandbookBackdrop.classList.remove("hidden");
+    var appRoot = document.getElementById("app");
+    if (appRoot) appRoot.inert = true;
+    setTimeout(function () {
+      if (state.wandbook.open && el.wandbookSearch) el.wandbookSearch.focus();
+    }, 40);
+  }
+
+  function closeWandbook() {
+    if (!state.wandbook.open) return;
+    el.wandbookBackdrop.classList.add("hidden");
+    state.wandbook.open = false;
+    state.wandbook.selectedId = null;
+    state.wandbook.loadedAny = false;
+    state.wandbook.query = "";
+    state.wandbook.category = "全部";
+    state.wandbook.sourcePage = "全部";
+    el.wandbookSearch.value = "";
+    if (el.wandbookSource) el.wandbookSource.value = "全部";
+    el.wandbookUndo.disabled = true;
+    el.wandbookCloseView.textContent = "返回主界面";
+    hideTooltip();
+    var appRoot = document.getElementById("app");
+    if (appRoot) appRoot.inert = false;
+    if (el.btnWandbook) el.btnWandbook.focus();
+  }
+
+  function bindWandbook() {
+    el.wandbookBackdrop.addEventListener("click", function (e) {
+      if (e.target === el.wandbookBackdrop) closeWandbook();
+    });
+    el.wandbookX.addEventListener("click", closeWandbook);
+    el.wandbookCloseView.addEventListener("click", closeWandbook);
+    el.wandbookUndo.addEventListener("click", function () {
+      undoLastBuildLoad(true);
+    });
+    el.wandbookSearch.addEventListener("input", function () {
+      state.wandbook.query = el.wandbookSearch.value || "";
+      renderWandbookList();
+      if (el.wandbookList) el.wandbookList.scrollTop = 0;
+    });
+    if (el.wandbookSource) {
+      el.wandbookSource.addEventListener("change", function () {
+        state.wandbook.sourcePage = el.wandbookSource.value || "全部";
+        renderWandbookList();
+        if (el.wandbookList) el.wandbookList.scrollTop = 0;
+      });
+    }
+    el.wandbookCats.addEventListener("click", function (e) {
+      var btn = e.target.closest ? e.target.closest(".book-cat") : null;
+      if (!btn) return;
+      state.wandbook.category = btn.dataset.category || "全部";
+      renderWandbookCats();
+      renderWandbookList();
+      if (el.wandbookList) el.wandbookList.scrollTop = 0;
+    });
+    el.wandbookList.addEventListener("click", function (e) {
+      var item = e.target.closest ? e.target.closest(".book-item") : null;
+      if (!item) return;
+      selectWandBuild(item.dataset.buildId);
+    });
+  }
+
+  // ---------------- event wiring ----------------
+  function bindTopbar() {
+    el.btnHelp.addEventListener("click", openRulesModal);
+    el.btnDemo.addEventListener("click", loadDemo);
+    el.btnWandbook.addEventListener("click", openWandbook);
+    el.btnUndoLoad.addEventListener("click", function () { undoLastBuildLoad(false); });
+    el.btnClear.addEventListener("click", function () {
+      if ((state.deck.length || state.alwaysCast.some(Boolean) || Object.keys(state.useOverrides).length) && !window.confirm("清空当前法杖的填充槽与始终施放，并恢复法术次数默认值？")) return;
+      state.deck = [];
+      state.alwaysCast = [null, null, null, null];
+      state.useOverrides = {};
+      clearMultiSelection();
+      clearUndoStack();
+      refreshLibraryUses();
+      renderDeckAndAlways();
+      updateNow();
+      showToast("已清空法杖");
+    });
+    el.btnClearDeck.addEventListener("click", function () {
+      if (!state.deck.length && !state.alwaysCast.some(Boolean)) return;
+      state.deck = [];
+      state.alwaysCast = [null, null, null, null];
+      clearMultiSelection();
+      renderDeck();
+      renderAlways();
+      updateNow();
+      showToast("已清空填充槽与始终施放");
+    });
+  }
+
+  function loadDemo() {
+    var hasContent = state.deck.length || state.alwaysCast.some(Boolean) || Object.keys(state.useOverrides).length;
+    if (hasContent && !window.confirm("加载示例法杖会替换当前填充槽、始终施放与基础数值，并恢复法术次数默认值，继续？")) return;
+    clearUndoStack();
+    state.useOverrides = {};
+    clearMultiSelection();
+    state.wand = {
+      name: DEMO.name, shuffle: DEMO.shuffle, spellsPerCast: DEMO.spellsPerCast,
+      castDelay: DEMO.castDelay, rechargeTime: DEMO.rechargeTime,
+      manaMax: DEMO.manaMax, manaCharge: DEMO.manaCharge, spread: DEMO.spread
+    };
+    state.alwaysCast = DEMO.alwaysCast.slice();
+    state.seed = 1337;
+    state.skinIndex = 0;
+    state.view = { scale: 1, x: 0, y: 0 };
+    state.autoFit = true;
+    if (el.toggleAutoFit) el.toggleAutoFit.checked = true;
+    if (el.seedInput) el.seedInput.value = 1337;
+    state.deck = [];
+    initDemoDeck();
+    syncInputsFromState();
+    refreshLibraryUses();
+    renderDeckAndAlways();
+    if (el.deckPanel) el.deckPanel.classList.remove("is-empty");
+    scheduleUpdate();
+    showToast("已加载示例法杖");
+  }
+
+  function bindLibrary() {
+    el.spellSearch.addEventListener("input", function () {
+      state.search = el.spellSearch.value || "";
+      applyLibraryFilter();
+    });
+    el.spellGrid.addEventListener("dragstart", function (e) {
+      var card = e.target.closest ? e.target.closest(".spell-card") : null;
+      if (!card) return;
+      setDragState(e, "library", card.dataset.id, null, card);
+    });
+    el.spellGrid.addEventListener("dragend", clearDragState);
+    el.spellGrid.addEventListener("click", function (e) {
+      var card = e.target.closest ? e.target.closest(".spell-card") : null;
+      if (!card) return;
+      if (e.ctrlKey || e.metaKey) {
+        toggleMultiSelection("library", card.dataset.id);
+      } else {
+        selectSingleSpell("library", card.dataset.id);
+      }
+    });
+    el.spellGrid.addEventListener("dblclick", function (e) {
+      var card = e.target.closest ? e.target.closest(".spell-card") : null;
+      if (!card) return;
+      addCardToDeck(card.dataset.id);
+      showToast("已加入法杖");
+    });
+    el.spellGrid.addEventListener("contextmenu", function (e) {
+      var card = e.target.closest ? e.target.closest(".spell-card") : null;
+      if (!card) return;
+      e.preventDefault();
+      openSpellModal(card.dataset.id, { source: "library" });
+    });
+  }
+
+  function bindDeckEvents() {
+    el.deckPanel.addEventListener("dragstart", function (e) {
+      var slot = e.target.closest ? e.target.closest(".deck-slot") : null;
+      if (slot) {
+        var index = Number(slot.dataset.index);
+        var card = state.deck[index];
+        var id = card ? card.id : null;
+        setDragState(e, "deck", id, index, slot);
+      }
+    });
+    el.alwaysRow.addEventListener("dragstart", function (e) {
+      var slot = e.target.closest ? e.target.closest(".always-slot.filled") : null;
+      if (!slot) return;
+      var i = Number(slot.dataset.index);
+      setDragState(e, "always", state.alwaysCast[i], i, slot);
+    });
+    el.alwaysRow.addEventListener("dragend", clearDragState);
+    el.deckPanel.addEventListener("dragend", clearDragState);
+
+    el.deckPanel.addEventListener("dragover", function (e) {
+      if (!state.drag) return;
+      e.preventDefault();
+      try { e.dataTransfer.dropEffect = state.drag.source === "library" ? "copy" : "move"; } catch (err) { /* noop */ }
+      updateDeckDropHints(e);
+    });
+    el.deckPanel.addEventListener("drop", function (e) {
+      if (!state.drag) return;
+      e.preventDefault();
+      e.stopPropagation();
+      handleDeckDrop(e);
+    });
+    el.deckPanel.addEventListener("dragleave", function (e) {
+      if (!el.deckPanel.contains(e.relatedTarget)) clearDropHints();
+    });
+
+    el.alwaysRow.addEventListener("dragover", function (e) {
+      if (!state.drag) return;
+      e.preventDefault();
+      e.stopPropagation();
+      var slot = e.target.closest ? e.target.closest(".always-slot") : null;
+      clearDropHints();
+      if (slot) slot.classList.add("drag-over");
+    });
+    el.alwaysRow.addEventListener("drop", function (e) {
+      if (!state.drag) return;
+      e.preventDefault();
+      e.stopPropagation();
+      handleAlwaysDrop(e);
+    });
+    el.alwaysRow.addEventListener("contextmenu", function (e) {
+      var slot = e.target.closest ? e.target.closest(".always-slot") : null;
+      if (!slot) return;
+      e.preventDefault();
+      var i = Number(slot.dataset.index);
+      if (state.alwaysCast[i]) openSpellModal(state.alwaysCast[i], { source: "always", index: i });
+    });
+    el.alwaysRow.addEventListener("click", function (e) {
+      var rm = e.target.closest ? e.target.closest(".mini-remove") : null;
+      if (rm) {
+        e.stopPropagation();
+        var slot = rm.closest(".always-slot");
+        if (slot) removeAlwaysAt(Number(slot.dataset.index));
+        return;
+      }
+      var slotEl = e.target.closest ? e.target.closest(".always-slot") : null;
+      if (!slotEl) return;
+      var i = Number(slotEl.dataset.index);
+      if (state.alwaysCast[i]) openSpellModal(state.alwaysCast[i], { source: "always", index: i });
+    });
+
+    el.deckPanel.addEventListener("click", function (e) {
+      var rm = e.target.closest ? e.target.closest(".slot-remove") : null;
+      if (rm) {
+        e.stopPropagation();
+        var slot = rm.closest(".deck-slot");
+        if (slot) removeDeckAt(Number(slot.dataset.index));
+        return;
+      }
+      var cardSlot = e.target.closest ? e.target.closest(".deck-slot") : null;
+      if (!cardSlot) return;
+      var idx = Number(cardSlot.dataset.index);
+      var card = state.deck[idx];
+      if (!card) return;
+      if (e.ctrlKey || e.metaKey) {
+        toggleMultiSelection("deck", card.uid);
+      } else {
+        selectSingleSpell("deck", card.uid);
+      }
+    });
+    el.deckPanel.addEventListener("contextmenu", function (e) {
+      var slot = e.target.closest ? e.target.closest(".deck-slot") : null;
+      if (!slot) return;
+      e.preventDefault();
+      var idx = Number(slot.dataset.index);
+      var card = state.deck[idx];
+      if (card) openSpellModal(card.id, { source: "deck", index: idx });
+    });
+  }
+
+  function bindFlowToolbar() {
+    el.seedInput.addEventListener("change", function () {
+      var v = Math.round(Number(el.seedInput.value));
+      if (!isFinite(v)) v = 0;
+      state.seed = Math.abs(v) % 2147483647;
+      el.seedInput.value = state.seed;
+      scheduleUpdate();
+    });
+    el.btnReroll.addEventListener("click", function () {
+      state.seed = Math.floor(Math.random() * 2147483646) + 1;
+      el.seedInput.value = state.seed;
+      state.view = { scale: state.view.scale, x: state.view.x, y: state.view.y };
+      scheduleUpdate();
+      showToast("已重掷种子：" + state.seed);
+    });
+  }
+
+  function bindGlobal() {
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape") {
+        if (state.wandbook.open) closeWandbook();
+        else if (!el.modalBackdrop.classList.contains("hidden")) closeModal();
+        else {
+          clearDragState();
+          clearMultiSelection();
+        }
+      }
+    });
+    document.addEventListener("keydown", handleSpellClipboardShortcut);
+    document.addEventListener("keydown", handleSpellDeleteShortcut);
+    document.addEventListener("click", function (e) {
+      if (!isEditableTarget(e.target) && document.activeElement && isEditableTarget(document.activeElement)) {
+        document.activeElement.blur();
+      }
+      if (!state.multiSelection.source) return;
+      if (state.wandbook.open) return;
+      if (el.modalBackdrop && !el.modalBackdrop.classList.contains("hidden")) return;
+      var target = e.target;
+      if (target && target.closest &&
+          (target.closest(".spell-card") || target.closest(".deck-slot") || target.closest(".slot-remove"))) {
+        return;
+      }
+      clearMultiSelection();
+    });
+    var resizeTimer = null;
+    window.addEventListener("resize", function () {
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(function () {
+        if (state.autoFit && state.flowBounds) fitView();
+      }, 120);
+    });
+    // Prevent accidental browser file-open when dropping outside the app zones.
+    window.addEventListener("dragover", function (e) {
+      if (state.drag) e.preventDefault();
+    });
+    window.addEventListener("drop", function (e) {
+      if (state.drag) {
+        e.preventDefault();
+        clearDragState();
+      }
+    });
+  }
+
+  // ---------------- init ----------------
+  function init() {
+    el = {
+      wandName: $("wand-name"),
+      wandShuffle: $("wand-shuffle"),
+      wandSpellsPerCast: $("wand-spells-per-cast"),
+      wandCastDelay: $("wand-cast-delay"),
+      wandRecharge: $("wand-recharge"),
+      wandManaMax: $("wand-mana-max"),
+      wandManaCharge: $("wand-mana-charge"),
+      wandSpread: $("wand-spread"),
+      dpsPanel: $("dps-panel"),
+      dpsValue: $("dps-value"),
+      dpsBase: $("dps-base"),
+      dpsRoundDamage: $("dps-round-damage"),
+      dpsRoundTime: $("dps-round-time"),
+      dpsCritFactor: $("dps-crit-factor"),
+      dpsBadge: $("dps-badge"),
+      btnDpsDetail: $("btn-dps-detail"),
+      wandImage: $("wand-image"),
+      wandSpriteWrap: $("wand-sprite-wrap"),
+      btnSkin: $("btn-skin"),
+      brandImage: document.querySelector(".brand-mark img"),
+      alwaysRow: $("always-row"),
+      deckPanel: $("deck-panel"),
+      deckSlots: $("deck-slots"),
+      deckCountPill: $("deck-count-pill"),
+      deckDropTail: $("deck-drop-tail"),
+      deckEmpty: $("deck-empty"),
+      deckFooterOrder: $("deck-footer-order"),
+      deckFooterShuffle: $("deck-footer-shuffle"),
+      btnClearDeck: $("btn-clear-deck"),
+      btnHelp: $("btn-help"),
+      btnDemo: $("btn-demo"),
+      btnClear: $("btn-clear"),
+      btnWandbook: $("btn-wandbook"),
+      btnUndoLoad: $("btn-undo-load"),
+      resCastBase: $("res-cast-base"),
+      resCastEff: $("res-cast-eff"),
+      resCastSub: $("res-cast-sub"),
+      resRechargeBase: $("res-recharge-base"),
+      resRechargeEff: $("res-recharge-eff"),
+      resRechargeSub: $("res-recharge-sub"),
+      resSpreadBase: $("res-spread-base"),
+      resSpreadEff: $("res-spread-eff"),
+      resSpreadSub: $("res-spread-sub"),
+      resManaBase: $("res-mana-base"),
+      resManaChargeBase: $("res-manacharge-base"),
+      resSpellsBase: $("res-spells-base"),
+      resShuffleBase: $("res-shuffle-base"),
+      resCapacitySub: $("res-capacity-sub"),
+      resultAlert: $("result-alert"),
+      sumCasts: $("sum-casts"),
+      sumTime: $("sum-time"),
+      sumManaCost: $("sum-mana-cost"),
+      sumMinMana: $("sum-min-mana"),
+      sumSkipped: $("sum-skipped"),
+      sumNodes: $("sum-nodes"),
+      spellSearch: $("spell-search"),
+      typeTabs: $("type-tabs"),
+      spellGrid: $("spell-grid"),
+      libraryCountPill: $("library-count-pill"),
+      flowPanel: $("flow-panel"),
+      flowViewport: $("flow-viewport"),
+      flowWorld: $("flow-world"),
+      flowEdges: $("flow-edges"),
+      flowNodes: $("flow-nodes"),
+      flowEmpty: $("flow-empty"),
+      flowWarning: $("flow-warning"),
+      flowRoundTag: $("flow-round-tag"),
+      flowCastPill: $("flow-cast-pill"),
+      flowNodePill: $("flow-node-pill"),
+      flowTimePill: $("flow-time-pill"),
+      flowEmpty: $("flow-empty"),
+      btnZoomIn: $("btn-zoom-in"),
+      btnZoomOut: $("btn-zoom-out"),
+      btnFit: $("btn-fit"),
+      zoomReadout: $("zoom-readout"),
+      toggleAutoFit: $("toggle-autofit"),
+      toggleNames: $("toggle-names"),
+      seedInput: $("seed-input"),
+      btnReroll: $("btn-reroll"),
+      flowLegend: document.querySelector(".flow-legend"),
+      tooltip: $("tooltip"),
+      toast: $("toast"),
+      modalBackdrop: $("modal-backdrop"),
+      modalClose: $("modal-close"),
+      modalHead: $("modal-head"),
+      modalBody: $("modal-body"),
+      modalFoot: $("modal-foot"),
+      modal: document.querySelector(".modal"),
+      wandbookBackdrop: $("wandbook-backdrop"),
+      wandbookTotal: $("wandbook-total"),
+      wandbookUndo: $("wandbook-undo"),
+      wandbookCloseView: $("wandbook-close-view"),
+      wandbookX: $("wandbook-x"),
+      wandbookSearch: $("wandbook-search"),
+      wandbookSource: $("wandbook-source"),
+      wandbookCats: $("wandbook-cats"),
+      wandbookList: $("wandbook-list"),
+      wandbookListCount: $("wandbook-list-count"),
+      wandbookNote: $("wandbook-note")
+    };
+
+    state.deck = [];
+    initDemoDeck();
+    syncInputsFromState();
+    buildLibrary();
+    renderDeckAndAlways();
+    bindBaseInputs();
+    bindDpsPanel();
+    bindTopbar();
+    bindLibrary();
+    bindDeckEvents();
+    bindFlowToolbar();
+    bindFlowInteractions();
+    bindModal();
+    bindUseEditor();
+    bindWandbook();
+    bindGlobal();
+    if (el.toggleAutoFit) el.toggleAutoFit.checked = state.autoFit;
+    if (el.toggleNames) el.toggleNames.checked = state.showNames;
+    if (el.seedInput) el.seedInput.value = state.seed;
+    updateUndoButton();
+    updateNow();
+    window.__NOITA_APP__ = {
+      state: state,
+      refreshSimulation: refreshSimulation,
+      renderFlow: renderFlow,
+      fitView: fitView,
+      openWandbook: openWandbook,
+      closeWandbook: closeWandbook,
+      selectWandBuild: selectWandBuild,
+      undoLastBuildLoad: undoLastBuildLoad,
+      openDpsModal: openDpsModal
+    };
+    window.addEventListener("load", function () {
+      setTimeout(function () { if (state.autoFit) fitView(); }, 250);
+    });
+    // Layout can settle after fonts/images or after the browser finishes its first
+    // grid pass. Keep the initial view adapted until the user takes control.
+    if (window.ResizeObserver) {
+      try {
+        var ro = new ResizeObserver(function () {
+          if (state.autoFit && state.flowBounds) requestAnimationFrame(function () { fitView(); });
+        });
+        ro.observe(el.flowViewport);
+      } catch (err) { /* noop */ }
+    }
+    setTimeout(function () { if (state.autoFit) fitView(); }, 700);
+    setTimeout(function () { if (state.autoFit) fitView(); }, 1600);
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", init);
+  } else {
+    init();
+  }
+})();

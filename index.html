@@ -1,0 +1,393 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Noita 法杖模拟器 · Wand Preload Lab</title>
+  <link rel="icon" type="image/png" href="assets/favicon.png">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="bg-layer" aria-hidden="true"></div>
+  <div id="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark">
+          <span class="brand-pulse"></span>
+          <img src="assets/wands/wand1.png" alt="">
+        </div>
+        <div class="brand-text">
+          <h1>NOITA <span>法杖模拟器</span></h1>
+          <p>WAND PRELOAD LAB <i></i> 初始施法理论 · 本地离线版</p>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <button class="btn ghost" id="btn-demo" title="载入演示法杖">加载示例</button>
+        <button class="btn ghost" id="btn-clear" title="清空填充槽与始终施放，并恢复法术次数默认值">清空法杖</button>
+        <button class="btn ghost hidden" id="btn-undo-load" title="撤销上一次从法杖库载入的法杖">撤销载入</button>
+        <button class="btn primary" id="btn-wandbook" title="打开法杖库：Wiki 编杖公式与来源注释">法杖库</button>
+        <button class="btn ghost" id="btn-help" title="查看模拟器规则与简化说明">模拟规则</button>
+      </div>
+    </header>
+
+    <main class="layout">
+      <!-- 左上：初始法杖 -->
+      <section class="panel panel-base" id="base-panel">
+        <div class="panel-head">
+          <div class="panel-title">
+            <span class="title-icon">✦</span>
+            <h2>法杖 · 初始数值</h2>
+          </div>
+          <span class="pill">BASE</span>
+        </div>
+        <div class="base-scroll">
+          <div class="wand-hero">
+            <div class="wand-sprite-wrap" id="wand-sprite-wrap" title="点击切换法杖贴图">
+              <div class="wand-halo"></div>
+              <img id="wand-image" src="assets/wands/wand1.png" alt="法杖贴图" draggable="false">
+            </div>
+            <input id="wand-name" class="wand-name" type="text" value="示例法杖" maxlength="32" aria-label="法杖名称">
+            <button class="btn tiny ghost" id="btn-skin" title="切换法杖贴图">换贴图</button>
+          </div>
+
+          <div class="stat-grid">
+            <label class="field">
+              <span class="field-label">乱序 <i class="hint" title="乱序杖会在充能、编辑或选中时打乱法术顺序；非乱序杖从左到右施放。">ⓘ</i></span>
+              <span class="switch">
+                <input type="checkbox" id="wand-shuffle">
+                <span class="switch-track"><span class="switch-thumb"></span></span>
+              </span>
+            </label>
+            <label class="field">
+              <span class="field-label">法术数/施放</span>
+              <span class="input-wrap"><input id="wand-spells-per-cast" type="number" min="1" max="26" step="1" value="1"><span class="unit">个</span></span>
+            </label>
+            <label class="field">
+              <span class="field-label">施放延迟</span>
+              <span class="input-wrap"><input id="wand-cast-delay" type="number" step="0.01" value="0.17"><span class="unit">s</span></span>
+            </label>
+            <label class="field">
+              <span class="field-label">充能时间</span>
+              <span class="input-wrap"><input id="wand-recharge" type="number" step="0.01" value="0.33"><span class="unit">s</span></span>
+            </label>
+            <label class="field">
+              <span class="field-label">法力最大值</span>
+              <span class="input-wrap"><input id="wand-mana-max" type="number" step="1" min="0" value="80"><span class="unit">蓝</span></span>
+            </label>
+            <label class="field">
+              <span class="field-label">法力充能速度</span>
+              <span class="input-wrap"><input id="wand-mana-charge" type="number" step="1" min="0" value="25"><span class="unit">/s</span></span>
+            </label>
+            <label class="field">
+              <span class="field-label">散射</span>
+              <span class="input-wrap"><input id="wand-spread" type="number" step="0.1" value="0"><span class="unit">°</span></span>
+            </label>
+            <div class="field readonly">
+              <span class="field-label">容量</span>
+              <span class="infinity-value">∞ <small>无限填充</small></span>
+            </div>
+          </div>
+
+        </div>
+        <div class="dps-panel" id="dps-panel" aria-label="DPS 估算">
+          <div class="dps-main">
+            <span class="dps-title" title="按当前一轮模拟树估算：单目标、全部投射物命中；不计目标抗性、暴击抗性、爆炸范围/持续伤害与储存载荷。DPS = 本轮期望伤害 ÷ 本轮耗时。">DPS 估算 <i class="hint">ⓘ</i></span>
+            <span class="dps-value" id="dps-value">—</span>
+            <span class="dps-unit">DPS</span>
+            <span class="dps-mode">含暴击期望</span>
+            <span class="dps-badge hidden" id="dps-badge">截断</span>
+            <button class="btn tiny ghost dps-detail-btn" id="btn-dps-detail" type="button" title="查看 DPS 计算明细" disabled>明细</button>
+          </div>
+          <div class="dps-meta">
+            <span>无暴击 <b id="dps-base">—</b></span>
+            <span>本轮伤害 <b id="dps-round-damage">—</b></span>
+            <span>耗时 <b id="dps-round-time">—</b></span>
+            <span>暴击期望 <b id="dps-crit-factor">—</b></span>
+          </div>
+        </div>
+      </section>
+
+      <!-- 中上：填充槽 -->
+      <section class="panel panel-deck" id="deck-panel">
+        <div class="panel-head">
+          <div class="panel-title">
+            <span class="title-icon">▦</span>
+            <h2>法杖填充槽</h2>
+          </div>
+          <div class="head-right">
+            <span class="pill" id="deck-count-pill">容量 ∞ · 未填充</span>
+            <button class="btn tiny ghost" id="btn-clear-deck" title="清空填充槽与始终施放槽中的全部法术">清空槽</button>
+          </div>
+        </div>
+        <div class="deck-hint">
+          <span>把下方法术拖入槽位</span>
+          <span class="dot"></span>
+          <span>拖动可调整顺序</span>
+          <span class="dot"></span>
+          <span>右键查看详情</span>
+          <span class="dot"></span>
+          <span>双击列表法术可快速添加</span>
+          <span class="dot"></span>
+          <span>Ctrl 多选</span>
+          <span class="dot"></span>
+          <span title="删除填充槽中已选中的法术">Delete 删除选中</span>
+        </div>
+        <div class="always-strip">
+          <span class="always-label">始终施放 <i class="hint" title="每次施法前预载，不耗蓝、不消耗次数；最多 4 个。把法术从下方拖到这里。">ⓘ</i></span>
+          <div class="always-row" id="always-row" aria-label="始终施放槽"></div>
+          <span class="mini-note">最多 4 个 · 拖入 / 右键详情</span>
+        </div>
+        <div class="deck-scroll" id="deck-scroll">
+          <div class="deck-slots" id="deck-slots"></div>
+          <div class="deck-drop-tail" id="deck-drop-tail" title="拖到这里追加法术">
+            <span class="tail-plus">＋</span>
+            <span>拖入法术</span>
+          </div>
+        </div>
+        <div class="deck-empty" id="deck-empty">
+          <div class="deck-empty-icon">∅</div>
+          <div>
+            <strong>法杖还是空的</strong>
+            <span>从左下法术库拖动法术到上方，或双击法术快速添加。</span>
+          </div>
+        </div>
+        <div class="deck-footer">
+          <span id="deck-footer-order">非乱序：按槽位顺序从左到右施放</span>
+          <span id="deck-footer-shuffle" class="hidden">乱序：每轮开始前洗牌</span>
+        </div>
+      </section>
+
+      <!-- 右上：填充后 -->
+      <section class="panel panel-result" id="result-panel">
+        <div class="panel-head">
+          <div class="panel-title">
+            <span class="title-icon">↯</span>
+            <h2>填充后 · 模拟</h2>
+          </div>
+          <span class="pill live"><i></i>实时</span>
+        </div>
+        <div class="result-scroll">
+          <div class="compare-list" id="compare-list">
+            <div class="compare-row" data-key="castDelay">
+              <span class="compare-name">施放延迟（首块）</span>
+              <span class="compare-values"><span class="val base" id="res-cast-base">0.17s</span><span class="arrow">→</span><span class="val eff" id="res-cast-eff">—</span></span>
+              <span class="compare-sub" id="res-cast-sub">首块</span>
+            </div>
+            <div class="compare-row" data-key="recharge">
+              <span class="compare-name">充能时间（本轮）</span>
+              <span class="compare-values"><span class="val base" id="res-recharge-base">0.33s</span><span class="arrow">→</span><span class="val eff" id="res-recharge-eff">—</span></span>
+              <span class="compare-sub" id="res-recharge-sub">本轮合计</span>
+            </div>
+            <div class="compare-row" data-key="spread">
+              <span class="compare-name">散射（首块）</span>
+              <span class="compare-values"><span class="val base" id="res-spread-base">0°</span><span class="arrow">→</span><span class="val eff" id="res-spread-eff">—</span></span>
+              <span class="compare-sub" id="res-spread-sub">首块（不含弹体自身散射）</span>
+            </div>
+            <div class="compare-row unchanged" data-key="mana">
+              <span class="compare-name">法力最大值</span>
+              <span class="compare-values"><span class="val base" id="res-mana-base">80</span></span>
+              <span class="compare-sub">法术不改变</span>
+            </div>
+            <div class="compare-row unchanged" data-key="manaCharge">
+              <span class="compare-name">法力充能速度</span>
+              <span class="compare-values"><span class="val base" id="res-manacharge-base">25/s</span></span>
+              <span class="compare-sub">法术不改变</span>
+            </div>
+            <div class="compare-row unchanged" data-key="spells">
+              <span class="compare-name">法术数/施放</span>
+              <span class="compare-values"><span class="val base" id="res-spells-base">1</span></span>
+              <span class="compare-sub">法杖固有属性</span>
+            </div>
+            <div class="compare-row unchanged" data-key="shuffle">
+              <span class="compare-name">乱序</span>
+              <span class="compare-values"><span class="val base" id="res-shuffle-base">否</span></span>
+              <span class="compare-sub">法杖固有属性</span>
+            </div>
+            <div class="compare-row unchanged" data-key="capacity">
+              <span class="compare-name">容量</span>
+              <span class="compare-values"><span class="val base">∞</span></span>
+              <span class="compare-sub" id="res-capacity-sub">已用 0 格</span>
+            </div>
+          </div>
+
+          <div class="result-alert hidden" id="result-alert"></div>
+
+          <div class="summary-title">本轮模拟摘要</div>
+          <div class="summary-grid">
+            <div class="summary-card">
+              <span class="summary-num" id="sum-casts">0</span>
+              <span class="summary-label">施法次数</span>
+            </div>
+            <div class="summary-card">
+              <span class="summary-num" id="sum-time">0.00<span class="summary-unit">s</span></span>
+              <span class="summary-label">总耗时（至下次可施放）</span>
+            </div>
+            <div class="summary-card">
+              <span class="summary-num" id="sum-mana-cost">0</span>
+              <span class="summary-label">净蓝耗</span>
+            </div>
+            <div class="summary-card">
+              <span class="summary-num" id="sum-min-mana">0</span>
+              <span class="summary-label">最低法力</span>
+            </div>
+            <div class="summary-card">
+              <span class="summary-num" id="sum-skipped">0</span>
+              <span class="summary-label">跳过</span>
+            </div>
+            <div class="summary-card">
+              <span class="summary-num" id="sum-nodes">0</span>
+              <span class="summary-label">树节点</span>
+            </div>
+          </div>
+          <div class="result-footnote">
+            施放延迟取本轮首块；充能时间为整轮累计；散射取首块。法力上限/回蓝不随法术改变。填充后数值按本模拟器的预载与法力时序计算，详见「模拟规则」。
+          </div>
+        </div>
+      </section>
+
+      <!-- 左下：法术库 -->
+      <section class="panel panel-library" id="library-panel">
+        <div class="panel-head">
+          <div class="panel-title">
+            <span class="title-icon">✧</span>
+            <h2>法术库</h2>
+          </div>
+          <div class="head-right">
+            <span class="pill" id="library-count-pill">422 个法术</span>
+          </div>
+        </div>
+        <div class="library-toolbar">
+          <div class="search-wrap">
+            <span class="search-icon">⌕</span>
+            <input id="spell-search" type="search" placeholder="搜索中文名 / 英文名 / ID..." autocomplete="off">
+          </div>
+          <div class="type-tabs" id="type-tabs"></div>
+        </div>
+        <div class="spell-grid" id="spell-grid" role="list">
+          <div class="spell-grid-empty" id="spell-grid-empty">没有匹配的法术</div>
+        </div>
+        <div class="library-footer">
+          <span><i class="legend-swatch type-proj"></i>颜色 = 法术类型</span>
+          <span>拖拽到法杖 / 始终施放槽</span>
+          <span>双击添加</span>
+          <span>右键详情</span>
+          <span title="点击选择一张；按住 Ctrl 点击可多选；Ctrl+C 复制，Ctrl+V 粘贴到法杖">Ctrl 多选 · Ctrl+C 复制 · Ctrl+V 粘贴</span>
+        </div>
+      </section>
+
+      <!-- 右下：流程图 -->
+      <section class="panel panel-flow" id="flow-panel">
+        <div class="panel-head flow-head">
+          <div class="panel-title">
+            <span class="title-icon">❖</span>
+            <h2>一轮施法 · 预载逻辑图</h2>
+          </div>
+          <div class="flow-head-meta">
+            <span class="pill" id="flow-cast-pill">0 次施法</span>
+            <span class="pill" id="flow-node-pill">0 节点</span>
+            <span class="pill" id="flow-time-pill">0.00s</span>
+          </div>
+        </div>
+        <div class="flow-toolbar">
+          <div class="flow-tools">
+            <button class="btn icon-btn" id="btn-zoom-out" title="缩小">−</button>
+            <span class="zoom-readout" id="zoom-readout">100%</span>
+            <button class="btn icon-btn" id="btn-zoom-in" title="放大">＋</button>
+            <button class="btn tiny ghost" id="btn-fit" title="适应整个树">适应</button>
+          </div>
+          <label class="tool-check"><input type="checkbox" id="toggle-autofit" checked><span>自动适应</span></label>
+          <label class="tool-check"><input type="checkbox" id="toggle-names"><span>显示名称</span></label>
+          <div class="flow-seed">
+            <span>洗牌种子</span>
+            <input type="number" id="seed-input" value="1337" min="0" step="1">
+            <button class="btn tiny ghost" id="btn-reroll" title="用新种子重新洗牌/随机">重掷</button>
+          </div>
+        </div>
+        <div class="flow-viewport" id="flow-viewport">
+          <div class="flow-world" id="flow-world">
+            <svg id="flow-edges" xmlns="http://www.w3.org/2000/svg"></svg>
+            <div id="flow-nodes"></div>
+          </div>
+          <div class="flow-empty" id="flow-empty">
+            <div class="empty-tree-icon">⌘</div>
+            <strong>预载逻辑图会显示在这里</strong>
+            <span>向法杖中填充法术后，这里会画出本轮施法：<br>施法块 → 抽取 → 多重施放 / 触发载荷 / 复制。</span>
+          </div>
+          <div class="flow-warning hidden" id="flow-warning"></div>
+          <div class="flow-round-tag" id="flow-round-tag"></div>
+          <div class="flow-zoom-hint">滚轮缩放 · 拖动空白平移 · 点击节点看详情</div>
+        </div>
+        <div class="flow-legend">
+          <span class="legend-title">连线</span>
+          <span><i class="edge-swatch e-cast"></i>施法 / 始终</span>
+          <span><i class="edge-swatch e-draw"></i>普通抽取</span>
+          <span><i class="edge-swatch e-multi"></i>多重施放</span>
+          <span><i class="edge-swatch e-trigger"></i>触发载荷</span>
+          <span><i class="edge-swatch e-copy"></i>复制 / 分裂</span>
+          <span><i class="edge-swatch e-store"></i>储存载荷</span>
+          <span class="legend-note">金圈 = 施法块 · 节点边框 = 法术类型 · ≈ = 近似/简化</span>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- 法杖库：成熟公式 / 注释界面 -->
+  <div class="wandbook-backdrop hidden" id="wandbook-backdrop">
+    <section class="wandbook" role="dialog" aria-modal="true" aria-labelledby="wandbook-title">
+      <header class="wandbook-head">
+        <div class="wandbook-title-wrap">
+          <div class="wandbook-mark">❖</div>
+          <div>
+            <h2 id="wandbook-title">法杖库</h2>
+            <p>Wiki 编杖公式 · 点击左侧即自动装填 · 来源与注释</p>
+          </div>
+        </div>
+        <div class="wandbook-head-actions">
+          <span class="pill" id="wandbook-total">法杖库</span>
+          <button class="btn ghost" id="wandbook-undo" title="恢复打开法杖库前的法杖" disabled>撤销载入</button>
+          <button class="btn primary" id="wandbook-close-view">返回主界面</button>
+          <button class="wandbook-x" id="wandbook-x" title="关闭法杖库">✕</button>
+        </div>
+      </header>
+      <div class="wandbook-body">
+        <aside class="wandbook-side">
+          <div class="book-search">
+            <input id="wandbook-search" type="text" placeholder="搜索法杖、法术名、Wiki 页面名…" autocomplete="off" aria-label="搜索法杖库">
+          </div>
+          <div class="book-sources">
+            <label for="wandbook-source">Wiki 来源</label>
+            <select id="wandbook-source" aria-label="按 Wiki 来源页面筛选"></select>
+          </div>
+          <div class="book-cats" id="wandbook-cats" aria-label="法杖库分类"></div>
+          <div class="book-list-head">
+            <span>选择一根法杖</span>
+            <span id="wandbook-list-count">427 套</span>
+          </div>
+          <div class="book-list" id="wandbook-list"></div>
+        </aside>
+        <main class="wandbook-note" id="wandbook-note" aria-live="polite"></main>
+      </div>
+    </section>
+  </div>
+
+  <!-- 法术详情 / 规则模态 -->
+  <div class="modal-backdrop hidden" id="modal-backdrop">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <button class="modal-close" id="modal-close" title="关闭">✕</button>
+      <div class="modal-head" id="modal-head"></div>
+      <div class="modal-body" id="modal-body"></div>
+      <div class="modal-foot" id="modal-foot"></div>
+    </div>
+  </div>
+
+  <div class="tooltip hidden" id="tooltip"></div>
+  <div class="toast hidden" id="toast"></div>
+
+  <script src="data/spells-data.js"></script>
+  <script src="data/wand-library.js"></script>
+  <script src="data/wand-wiki-formulas.js"></script>
+  <script src="simulator.js"></script>
+  <script src="dps.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

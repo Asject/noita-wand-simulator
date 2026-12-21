@@ -1,0 +1,28 @@
+HOOK	抓钩魔弹	Spell hook.png
+WHITE_HOLE	白洞	Spell_white_hole.png
+WHITE_HOLE_BIG	巨型白洞	Spell white hole big.png
+WHITE_HOLE_GIGA	终极白洞	Spell white hole giga.png
+FISH	召唤鱼	Spell_fish.png
+ANTIHEAL	致命治愈	Spell antiheal.png
+CASTER_CAST	内在施法	Spell_caster_cast.png
+TOUCH_PISS	黄金之触？	Spell touch piss.png
+TOUCH_GRASS	草之触	Spell touch grass.png
+MASS_POLYMORPH	变形	Spell_mass_polymorph.png
+I_SHOT	复制法术-前后	I_shot.png
+Y_SHOT	复制法术 - 分叉	Y_shot.png
+T_SHOT	复制法术 - T	T_shot.png
+W_SHOT	复制法术 - 三叉	W_shot.png
+QUAD_SHOT	复制法术 - 十字	Quad_shot.png
+PENTA_SHOT	复制法术 - 五边形	Penta_shot.png
+HEXA_SHOT	复制法术 - 六边形	Hexa_shot.png
+TRUE_ORBIT	行星环绕	Spell_true_orbit.png
+ANTI_HOMING	反追踪	Spell anti_homing.png
+HOMING_WAND	魔杖追踪	Spell_homing_wand.png
+ZERO_DAMAGE	无害化	Spell_zero_damage.png
+CLUSTERMOD	集束弹	Spell_clustermod.png
+SEA_SWAMP	沼泽之海	Spell swamp.png
+SEA_MIMIC	拟态之海	Spell_sea_mimic.png
+BOUNCE_SMALL_EXPLOSION	小型爆炸弹跳	Spell_bounce_small_explosion.png
+BOUNCE_LIGHTNING	闪电弹跳	Spell_bounce_lightning.png
+BOUNCE_HOLE	真空弹跳	Spell_bounce_hole.png
+CESSATION	遁入虚空	Spell_cessation.png
