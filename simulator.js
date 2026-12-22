@@ -1,13 +1,14 @@
 /*
  * Noita 法杖模拟器 - 施法/预载模拟引擎
  *
- * 目标：根据中文 Noita Wiki 的施法理论，模拟“一轮施法”（从当前牌库开始，
- * 到牌库耗尽 / 回绕 / 刷新环 / 无法继续为止）中的预载树、法杖延迟、充能、
- * 蓝耗、最低法力与触发载荷。
+ * 目标：模拟“按住施法”的一轮过程（从当前牌库开始，直到牌库耗尽 / 回绕 /
+ * 无法继续为止）中的预载树、法杖延迟、充能、蓝耗、最低法力与触发载荷。
+ * RESET 只重装牌库并让连续施法继续，最终充能发生在牌库耗尽或回绕时。
  *
- * 这是一个尽力而为的模拟器，不是游戏源码的逐行复刻。高级法术
- * （字母复制、一分为多、追加触发、随机法术、刷新环、Omega 等）做了
- * 可解释的简化，并在对应节点上标记 “≈”。详见 app 内“模拟规则”。
+ * 高级法术的调用/递归/禁抽/触发载荷/追加触发/一分为多/条件/刷新口径依据
+ * 本机 Noita 的 data/scripts/gun/gun.lua 与 gun_actions.lua 实现；随机数
+ * 序列仍使用本引擎的确定性种子而非游戏帧/牌区播种。实体战斗效果（伤害、
+ * 爆炸、材料、命中、敌人/地形等）不在本预载引擎中计算。详见 app 内“模拟规则”。
  */
 (function (root, factory) {
   var api = factory(root);
@@ -17,28 +18,31 @@
   "use strict";
 
   var CONFIG = {
-    maxNodes: 2600,
+    maxNodes: 4000,
     maxCasts: 500,
-    maxWrapsPerCast: 2,
+    maxWrapsPerCast: 12,
     maxSkipAttempts: 450,
     maxDepth: 90,
-    maxCopyDepth: 2,
-    maxBulkCopies: 36
+    recursionLimit: 2
   };
 
   var SPELL_DATA = null;
   var SPELLS = [];
   var SPELL_BY_ID = Object.create(null);
   var TYPE_ORDER = [];
+  var ACTION_META = null;
+  var RECURSIVE_IDS = Object.create(null);
+  var TRIGGER_ACTIONS = Object.create(null);
+  var TARGET_RELATED = Object.create(null);
+  var UNLOCK_FLAGS = Object.create(null);
 
-  var RECURSIVE_COPY_IDS = {
-    ALPHA: 1, GAMMA: 1, TAU: 1, MU: 1, PHI: 1, SIGMA: 1, OMEGA: 1, ZETA: 1,
-    DUPLICATE: 1, DRAW_RANDOM: 1, DRAW_3_RANDOM: 1, DRAW_RANDOM_X3: 1,
-    RANDOM_SPELL: 1, RANDOM_PROJECTILE: 1, RANDOM_STATIC_PROJECTILE: 1,
-    ADD_TRIGGER: 1, ADD_TIMER: 1, ADD_DEATH_TRIGGER: 1,
-    DIVIDE_2: 1, DIVIDE_3: 1, DIVIDE_4: 1, DIVIDE_10: 1,
-    RESET: 1, BURST_X: 1
-  };
+  // Fallback used only if the optional action metadata block is unavailable.
+  // The shipped spells-data.js carries the authoritative game-derived metadata.
+  var FALLBACK_RECURSIVE = [
+    "NUKE_GIGA", "DUPLICATE", "RANDOM_SPELL", "RANDOM_PROJECTILE", "RANDOM_MODIFIER",
+    "RANDOM_STATIC_PROJECTILE", "DRAW_RANDOM", "DRAW_RANDOM_X3", "DRAW_3_RANDOM",
+    "ALL_SPELLS", "ALPHA", "GAMMA", "TAU", "OMEGA", "MU", "PHI", "SIGMA", "ZETA", "RESET"
+  ];
 
   var TRIGGER_NAME = {
     hit: "命中触发",
@@ -54,6 +58,25 @@
     SPELLS = data.spells;
     SPELL_BY_ID = Object.create(null);
     TYPE_ORDER = [];
+    ACTION_META = (data && data.actionMeta) || (root && root.NOITA_ACTION_META) || null;
+    RECURSIVE_IDS = Object.create(null);
+    TRIGGER_ACTIONS = Object.create(null);
+    TARGET_RELATED = Object.create(null);
+    UNLOCK_FLAGS = Object.create(null);
+    (ACTION_META && ACTION_META.recursive || FALLBACK_RECURSIVE).forEach(function (id) {
+      RECURSIVE_IDS[id] = true;
+    });
+    if (ACTION_META) {
+      Object.keys(ACTION_META.triggers || {}).forEach(function (id) {
+        TRIGGER_ACTIONS[id] = ACTION_META.triggers[id];
+      });
+      Object.keys(ACTION_META.triggerTargets || {}).forEach(function (id) {
+        TARGET_RELATED[id] = ACTION_META.triggerTargets[id];
+      });
+      Object.keys(ACTION_META.unlockFlags || {}).forEach(function (id) {
+        UNLOCK_FLAGS[id] = ACTION_META.unlockFlags[id];
+      });
+    }
     SPELLS.forEach(function (s) {
       s._cls = classifySpell(s);
       SPELL_BY_ID[s.id] = s;
@@ -66,15 +89,20 @@
     var id = s.id;
     var c = {
       triggerKind: null,
+      triggerDraw: 0,
       payloadEdgeType: null,
       addTrigger: null,
       divide: 0,
       copyKind: null,
       randomLib: null,
       isRandom: false,
+      isRandomExplosion: false,
       isCondition: false,
       isReset: false,
       isBurstX: false,
+      recursive: !!RECURSIVE_IDS[id],
+      relatedCount: TARGET_RELATED[id] || 0,
+      unlockFlag: UNLOCK_FLAGS[id] || null,
       effectiveDraw: s.draw || 0,
       simplified: false
     };
@@ -102,34 +130,45 @@
     else if (id === "RANDOM_SPELL") c.randomLib = "任何";
     else if (id === "RANDOM_PROJECTILE") c.randomLib = "投射物";
     else if (id === "RANDOM_STATIC_PROJECTILE") c.randomLib = "静态投射物";
-    else if (id === "RANDOM_MODIFIER" || id === "RANDOM_EXPLOSION") c.isRandom = true;
+    else if (id === "RANDOM_MODIFIER") c.randomLib = "投射修正";
+    else if (id === "RANDOM_EXPLOSION") { c.isRandom = true; c.isRandomExplosion = true; }
 
+    // Native payload triggers.  This is derived from the game action source,
+    // not from a name heuristic, so utility spells such as Long-Distance Cast
+    // are classified too.
     if (!c.addTrigger && !c.copyKind && !c.randomLib) {
-      if (id === "DELAYED_SPELL") c.triggerKind = "delayed";
-      else if (id === "SUMMON_HOLLOW_EGG") c.triggerKind = "stored";
-      else if (id === "LASER_LUMINOUS_DRILL") c.triggerKind = "timer";
-      else if (id.indexOf("_DEATH_TRIGGER") >= 0) c.triggerKind = "expiration";
-      else if (id.indexOf("_TIMER") >= 0) c.triggerKind = "timer";
-      else if (id.indexOf("_TRIGGER") >= 0) c.triggerKind = "hit";
+      var trig = TRIGGER_ACTIONS[id];
+      if (trig) {
+        c.triggerKind = trig.kind;
+        c.triggerDraw = trig.count;
+      } else if (!ACTION_META) {
+        // Compatibility fallback for data files without the metadata block.
+        if (id === "DELAYED_SPELL") c.triggerKind = "delayed";
+        else if (id === "SUMMON_HOLLOW_EGG") c.triggerKind = "stored";
+        else if (id === "LASER_LUMINOUS_DRILL") c.triggerKind = "timer";
+        else if (id.indexOf("_DEATH_TRIGGER") >= 0) c.triggerKind = "expiration";
+        else if (id.indexOf("_TIMER") >= 0) c.triggerKind = "timer";
+        else if (id.indexOf("_TRIGGER") >= 0) c.triggerKind = "hit";
+      }
     }
     if (c.triggerKind) {
-      c.effectiveDraw = s.draw || 1;
+      if (!c.triggerDraw) c.triggerDraw = s.draw || 1;
+      c.effectiveDraw = c.triggerDraw;
       c.payloadEdgeType = c.triggerKind === "stored" ? "store" : "trigger";
     }
 
-    // 这些法术的 draw 字段在 Wiki 数据里表示“特殊效果”的目标/附带抽取，
-    // 而不是从牌库抽一张普通牌。由对应的特殊逻辑处理。
+    // Actions that own a non-standard draw mechanism are dispatched directly.
     if (c.randomLib) c.effectiveDraw = 0;
-    if (c.copyKind === "alpha" || c.copyKind === "gamma" || c.copyKind === "tau" ||
-        c.copyKind === "phi" || c.copyKind === "omega" || c.copyKind === "zeta" ||
-        c.copyKind === "draw_random" || c.copyKind === "draw_3_random" ||
-        c.copyKind === "draw_random_x3") {
-      c.effectiveDraw = 0;
-    }
-    if (c.addTrigger || c.divide || c.isReset || c.isBurstX) c.effectiveDraw = 0;
+    if (c.copyKind) c.effectiveDraw = 0;
+    if (c.addTrigger || c.divide || c.isReset || c.isBurstX || c.isCondition) c.effectiveDraw = 0;
 
     c.edgeType = s.type === "多重释放" ? "multicast" : "draw";
     return c;
+  }
+
+  function numOr(v, fallback) {
+    var n = Number(v);
+    return isFinite(n) ? n : fallback;
   }
 
   function mulberry32(seed) {
@@ -235,6 +274,36 @@
     var manaCharge = Math.max(0, Number(wand.manaCharge) || 0);
     var baseSpread = Number(wand.spread) || 0;
     var useOverrides = normalizeUseOverrides(config.useOverrides);
+    var conditions = config.conditions || {};
+    var conditionEnemies = conditions.enemyCount == null ? numOr(conditions.enemies, 0) : Number(conditions.enemyCount);
+    var conditionProjectiles = conditions.projectileCount == null ? numOr(conditions.projectiles, 0) : Number(conditions.projectileCount);
+    var conditionHp = conditions.hpPct == null ? numOr(conditions.hpFraction, 1) : Number(conditions.hpPct);
+    if (!isFinite(conditionEnemies) || conditionEnemies < 0) conditionEnemies = 0;
+    if (!isFinite(conditionProjectiles) || conditionProjectiles < 0) conditionProjectiles = 0;
+    if (!isFinite(conditionHp)) conditionHp = 1;
+    if (conditionHp > 1) conditionHp = conditionHp / 100;
+    var ifHalfStatus = Number(conditions.ifHalfInitial);
+    if (!isFinite(ifHalfStatus)) ifHalfStatus = 0;
+    ifHalfStatus = ifHalfStatus ? 1 : 0;
+    var randomUnlockedFlags = config.unlockedFlags || null;
+    if (Array.isArray(randomUnlockedFlags)) {
+      var flagMap = Object.create(null);
+      randomUnlockedFlags.forEach(function (flag) { flagMap[flag] = true; });
+      randomUnlockedFlags = flagMap;
+    }
+    var otherWandSpells = [];
+    (config.otherWands || []).forEach(function (ow) {
+      if (!ow) return;
+      var ids = Array.isArray(ow) ? ow : (ow.spells || ow.deck || []);
+      ids.forEach(function (id) {
+        if (SPELL_BY_ID[id]) otherWandSpells.push(id);
+      });
+      if (ow && !Array.isArray(ow)) {
+        (ow.alwaysCast || []).forEach(function (id) {
+          if (SPELL_BY_ID[id]) otherWandSpells.push(id);
+        });
+      }
+    });
 
     var rootNode = null;
     var state = null;
@@ -272,8 +341,16 @@
         cardsRemovedTotal: 0,
         resetSeen: false,
         resetCount: 0,
-        wrapBlocked: false,
+        castResetCount: 0,
+        refreshCount: 0,
+        anyReset: false,
         forceStopDraws: false,
+        dontDrawActions: false,
+        reloading: false,
+        playingPermanentCard: false,
+        gotProjectiles: false,
+        startReload: false,
+        ifHalfStatus: ifHalfStatus,
         wrapThisCast: false,
         wrapsThisCast: 0,
         wrapped: false,
@@ -439,10 +516,16 @@
 
     function cardSpell(card) { return card.spell; }
 
+    function spellMana(spell) {
+      if (!spell || spell.mana == null) return 10;
+      return Number(spell.mana) || 0;
+    }
+
     function createSpellNode(card, parent, block, edgeType, edgeLabel, opts) {
       opts = opts || {};
       if (!canAddNode()) return null;
-      var spell = cardSpell(card);
+      var spell = card ? cardSpell(card) : opts.spell;
+      if (!spell) return null;
       var depth = parent ? (parent.depth + 1) : 0;
       if (depth > CONFIG.maxDepth) {
         markTruncated("嵌套层级过深（上限 " + CONFIG.maxDepth + "）");
@@ -465,17 +548,21 @@
         block: block,
         isCopy: !!opts.isCopy,
         isAlways: !!opts.isAlways,
+        recursionLevel: opts.recursionLevel == null ? 0 : opts.recursionLevel,
         copyDepth: opts.copyDepth || 0,
-        usesBefore: card.usesRemaining,
-        usesAfter: card.usesRemaining,
+        usesBefore: card && card.usesRemaining != null ? card.usesRemaining : null,
+        usesAfter: card && card.usesRemaining != null ? card.usesRemaining : null,
         manaCharged: 0,
         suppressOwnDraw: !!opts.suppressOwnDraw,
         skipTiming: !!opts.skipTiming,
         freeMana: !!opts.freeMana,
-        isRandom: false,
-        isRandomExternal: false,
+        isRandom: !!opts.isRandom,
+        isRandomExternal: !!opts.isRandomExternal,
+        randomAttempts: 0,
+        randomFallback: false,
         isSimplified: false,
-        note: ""
+        note: opts.note || "",
+        actionMode: opts.actionMode || (opts.isCopy ? "call" : (opts.isAlways ? "always" : "draw"))
       };
       if (parent) parent.children.push(node);
       state.nodeCount++;
@@ -485,10 +572,11 @@
         block.hasProjectile = true;
       }
       if (!opts.isCopy && !opts.freeMana && !opts.isAlways) {
-        state.castCost += (Number(spell.mana) || 0);
-        node.manaCharged = Number(spell.mana) || 0;
+        var mana = spellMana(spell);
+        state.castCost += mana;
+        node.manaCharged = mana;
       }
-      if (!opts.isCopy && !opts.skipTiming) {
+      if (block && !opts.skipTiming) {
         applyTiming(block, spell);
         block.cards.push(node);
       }
@@ -529,7 +617,7 @@
         manaCharged: 0,
         isRandom: false,
         isRandomExternal: false,
-        isSimplified: true,
+        isSimplified: false,
         note: reason || ""
       };
       if (parent) parent.children.push(node);
@@ -538,607 +626,727 @@
       return node;
     }
 
-    function ensureDeck() {
-      if (state.deck.length > 0) return true;
-      if (state.wrapBlocked) return false;
-      if (state.discard.length === 0) return false;
-      if (state.wrapsThisCast >= CONFIG.maxWrapsPerCast) {
-        markTruncated("回绕次数超过模拟上限（" + CONFIG.maxWrapsPerCast + "）");
-        return false;
+    // ---------------- game-faithful draw / action engine ----------------
+
+    function orderDeckNow() {
+      if (shuffle) {
+        var arr = state.deck.slice();
+        for (var i = arr.length - 1; i > 0; i--) {
+          var j = Math.floor(rng() * (i + 1));
+          var tmp = arr[i];
+          arr[i] = arr[j];
+          arr[j] = tmp;
+        }
+        state.deck = arr;
+      } else {
+        state.deck.sort(function (a, b) {
+          var ai = (typeof a.slotIndex === "number") ? a.slotIndex : 0;
+          var bi = (typeof b.slotIndex === "number") ? b.slotIndex : 0;
+          return ai - bi;
+        });
       }
-      // 回绕只是把弃牌堆按顺序移回牌库；乱序洗牌发生在装填/充能完成时，
-      // 不会因为一次普通的抽牌回绕而重新洗牌。
-      var refill = state.discard;
-      state.discard = [];
-      state.deck = refill;
-      state.wrapsThisCast++;
-      state.wrapThisCast = true;
-      state.wrapped = true;
-      return true;
     }
 
-    function takeTopCard() {
-      if (state.deck.length === 0) return null;
-      var c = state.deck.shift();
+    function refillDeckFromDiscard() {
+      if (state.discard.length) {
+        for (var i = 0; i < state.discard.length; i++) state.deck.push(state.discard[i]);
+        state.discard = [];
+      }
+      orderDeckNow();
+    }
+
+    function appendNote(node, text) {
+      if (!node || !text) return;
+      node.note = node.note ? (node.note + "；" + text) : text;
+    }
+
+    function spellIsUnlocked(spell) {
+      if (!spell || !spell._cls || !spell._cls.unlockFlag) return true;
+      if (!randomUnlockedFlags) return true;
+      return !!randomUnlockedFlags[spell._cls.unlockFlag];
+    }
+
+    function recursionFor(spell, rec) {
+      rec = rec == null ? 0 : rec;
+      if (spell && spell._cls && spell._cls.recursive) {
+        return rec >= CONFIG.recursionLimit ? -1 : rec + 1;
+      }
+      return rec;
+    }
+
+    function isCoreSpell(spell) {
+      return !!spell && (spell.type === "投射物" || spell.type === "静态投射物" || spell.type === "材料");
+    }
+
+    function isPayloadCandidate(spell) {
+      return !!spell && (spell.type === "投射物" || spell.type === "静态投射物" ||
+        spell.type === "材料" || spell.type === "实用");
+    }
+
+    function spellById(id) {
+      return SPELL_BY_ID[id] || null;
+    }
+
+    // Returns "ok", "skip", "empty" or "stop".  Base wand draws use
+    // instantReload=false; every action-driven draw uses true, matching gun.lua.
+    function drawAction(instantReload, parent, block, edgeType, edgeLabel, opts) {
+      if (state.stop) return "stop";
+      if (!canAddNode()) return "stop";
+      if (state.deck.length === 0) {
+        if (instantReload && !state.forceStopDraws) {
+          if (state.discard.length > 0) {
+            if (state.wrapsThisCast >= CONFIG.maxWrapsPerCast) {
+              markTruncated("回绕次数超过模拟上限（" + CONFIG.maxWrapsPerCast + "）");
+              return "stop";
+            }
+            refillDeckFromDiscard();
+            state.wrapsThisCast++;
+            state.wrapThisCast = true;
+            state.wrapped = true;
+            state.startReload = true;
+          } else {
+            state.startReload = true;
+            return "empty";
+          }
+        } else {
+          state.reloading = true;
+          return "empty";
+        }
+      }
+      if (state.deck.length === 0) {
+        state.reloading = true;
+        return "empty";
+      }
+
+      var card = state.deck.shift();
       state.castCardsRemoved++;
       state.cardsRemovedTotal++;
-      return c;
-    }
-
-    function attemptDrawCard(parent, block, edgeType, edgeLabel, opts) {
-      opts = opts || {};
-      if (state.stop) return null;
-      if (!canAddNode()) return null;
-      if (!ensureDeck()) return null;
-      if (state.deck.length === 0) return null;
-
-      var card = takeTopCard();
-      if (!card) return null;
       var spell = card.spell;
 
-      // 使用次数为 0：无效抽取，不进手牌、不消耗抽取数。
       if (card.usesRemaining !== null && card.usesRemaining <= 0) {
         state.discard.push(card);
         createSkipNode(card, parent, block, "使用次数耗尽");
         state.skipped++;
         state.skipAttemptsCast++;
         if (state.skipAttemptsCast > CONFIG.maxSkipAttempts) markTruncated("无效抽取次数过多");
-        return { status: "skip" };
+        return "skip";
       }
 
-      // 蓝耗不足：无效抽取。复制/追加触发的免费目标不受此限。
-      if (!opts.freeMana && (Number(spell.mana) || 0) > 0 && (Number(spell.mana) || 0) > state.mana + 1e-9) {
+      var cost = spellMana(spell);
+      if (cost > state.mana + 1e-9) {
         state.discard.push(card);
         createSkipNode(card, parent, block, "法力不足");
         state.skipped++;
         state.skipAttemptsCast++;
         if (state.skipAttemptsCast > CONFIG.maxSkipAttempts) markTruncated("无效抽取次数过多");
-        return { status: "skip" };
+        return "skip";
       }
 
-      var usesBefore = card.usesRemaining;
-      if (!opts.freeMana) {
-        state.mana -= (Number(spell.mana) || 0);
-        state.minMana = Math.min(state.minMana, state.mana);
-      }
+      state.mana -= cost;
+      state.minMana = Math.min(state.minMana, state.mana);
       state.hand.push(card);
+      if (isCoreSpell(spell)) state.gotProjectiles = true;
 
       var node = createSpellNode(card, parent, block, edgeType, edgeLabel, {
-        isCopy: false,
-        isAlways: false,
-        suppressOwnDraw: !!opts.suppressOwnDraw,
-        skipTiming: !!opts.skipTiming,
-        freeMana: !!opts.freeMana
+        actionMode: "draw",
+        recursionLevel: 0
       });
-      if (!node) return null;
+      if (!node) return "stop";
       card._drawNode = node;
-      node.usesBefore = usesBefore;
+      node.usesBefore = card.usesRemaining;
       node.usesAfter = card.usesRemaining;
-      if (!node.suppressOwnDraw) populateNode(node, block, { isCopy: false });
-      return { status: "ok", node: node, card: card };
+      executeAction(node, block, { mode: "draw" });
+      return state.stop ? "stop" : "ok";
     }
 
-    function drawChildren(parent, block, budget, edgeType, opts) {
+    function drawActions(howMany, instantReload, parent, block, opts) {
       opts = opts || {};
+      if (state.stop) return 0;
+      if (state.dontDrawActions) return 0;
+      if (state.playingPermanentCard && howMany === 1) return 0;
+      if (!(howMany > 0)) return 0;
+
+      var edgeType = opts.edgeType || (block && block.isPayload ? "trigger" : "draw");
+      var drawn = 0;
       var label = 1;
-      var guard = 0;
-      while (budget > 0 && !state.stop && !state.forceStopDraws) {
+      for (var i = 0; i < howMany; i++) {
+        if (state.stop) break;
         if (state.nodeCount >= CONFIG.maxNodes) {
           markTruncated("节点数量达到上限（" + CONFIG.maxNodes + "）");
           break;
         }
-        var res = attemptDrawCard(parent, block, edgeType, label, opts);
-        if (!res) break;
-        if (res.status === "skip") {
-          guard++;
-          if (guard > CONFIG.maxSkipAttempts) {
-            markTruncated("无效抽取次数过多");
-            break;
+        var res = drawAction(instantReload, parent, block, edgeType, label, opts);
+        if (res === "skip") {
+          var retrySafety = 0;
+          while (state.deck.length > 0 && !state.stop) {
+            res = drawAction(instantReload, parent, block, edgeType, label, opts);
+            if (res === "ok") break;
+            if (res !== "skip") break;
+            retrySafety++;
+            if (retrySafety > CONFIG.maxSkipAttempts) {
+              markTruncated("无效抽取次数过多");
+              break;
+            }
           }
-          continue;
         }
-        budget--;
-        label++;
+        if (res === "ok") {
+          drawn++;
+          label++;
+          if (state.reloading) return drawn;
+        } else {
+          break;
+        }
       }
-      return label - 1;
+      return drawn;
     }
 
-    /**
-     * 一次施法结束时的常规弃牌与使用次数结算。
-     * Wiki 口径：被抽取的法术不是一抽到就扣次数，而是在本次施法的弃牌阶段
-     * 尝试结算。实用/其他类型总会尝试结算；其他类型只有在本次手牌中出现过
-     * 投射物、静态投射物或材料法术时才会结算。始终施放副本直接销毁；刚用尽
-     * 次数而从手牌变为 0 次的副本也不会进入弃牌堆。
-     */
-    function settleHandAtEndOfCast() {
-      var hasCore = false;
-      state.hand.forEach(function (card) {
-        var t = card.spell && card.spell.type;
-        if (t === "投射物" || t === "静态投射物" || t === "材料") hasCore = true;
+    function invokeSpell(spell, card, parent, block, opts) {
+      opts = opts || {};
+      if (!spell || state.stop) return null;
+      var rec = opts.recursionLevel == null ? 0 : opts.recursionLevel;
+      if (rec < 0 && !opts.allowNegativeRecursion) return null;
+      var node = createSpellNode(card || null, parent, block,
+        opts.edgeType || "copy", opts.edgeLabel,
+        {
+          isCopy: true,
+          recursionLevel: rec,
+          skipTiming: !!opts.skipTiming,
+          isRandom: !!opts.isRandom,
+          isRandomExternal: !!opts.isRandomExternal,
+          note: opts.note || "",
+          spell: spell,
+          actionMode: "call"
+        });
+      if (!node) return null;
+      executeAction(node, block, { mode: "call", iteration: opts.iteration });
+      return node;
+    }
+
+    function invokeCard(card, parent, block, rec, opts) {
+      if (!card || !card.spell) return null;
+      opts = opts || {};
+      opts.recursionLevel = rec;
+      return invokeSpell(card.spell, card, parent, block, opts);
+    }
+
+    function executeAction(node, block, opts) {
+      if (!node) return undefined;
+      if (state.stop) return undefined;
+      opts = opts || {};
+      var cls = node.cls;
+      var result;
+      if (cls.isReset) result = handleReset(node, block);
+      else if (cls.isBurstX) result = handleBurstX(node, block);
+      else if (cls.addTrigger) result = handleAddTrigger(node, block);
+      else if (cls.divide) result = handleDivide(node, block, opts);
+      else if (cls.copyKind) result = handleCopy(node, block, cls.copyKind);
+      else if (cls.randomLib) result = handleRandomAction(node, block, cls.randomLib);
+      else if (cls.triggerKind) result = handleTrigger(node, block);
+      else if (cls.isCondition) result = handleCondition(node, block);
+      else {
+        if (node.spellId === "DAMAGE_FOREVER" && state.mana > 50) {
+          // 法力转伤害: the action converts the current mana above 50 into
+          // projectile damage and leaves the pooled mana at 50.  Damage itself
+          // is not part of this preload simulator, but the mana mutation is
+          // observable and is saved/restored by Mu/Phi/Sigma as in gun.lua.
+          var convertedMana = state.mana - 50;
+          state.mana = 50;
+          state.castCost += convertedMana;
+          state.minMana = Math.min(state.minMana, state.mana);
+        }
+        if (cls.isRandomExplosion) {
+          appendNote(node, "命中或失效时随机释放固定的 25 种法术之一（命中实体效果不在预载树内展开）");
+        }
+        if (node.spellId === "ALL_SPELLS") {
+          appendNote(node, "施放全法术加载实体并追加 +100 帧施放/充能（实体效果不在预载树内展开；递归标记按源码生效）");
+        }
+        if (node.spellId === "NUKE_GIGA") {
+          appendNote(node, "源码带递归标记，会被复制递归上限约束；巨型核弹的爆炸实体不在预载树内展开");
+        }
+        if (cls.effectiveDraw > 0) {
+          var etype = node.type === "多重释放" ? "multicast" : "draw";
+          drawActions(cls.effectiveDraw, true, node, block, { edgeType: etype });
+        }
+      }
+      node.actionReturn = result;
+      return result;
+    }
+
+    function handleAlpha(node, block) {
+      var target = state.discard[0] || state.hand[0] || state.deck[0] || null;
+      if (!target) { appendNote(node, "没有可复制的法术"); return; }
+      var rec = recursionFor(target.spell, node.recursionLevel);
+      if (rec < 0) { appendNote(node, "目标递归等级超限，未复制"); return; }
+      invokeCard(target, node, block, rec, { edgeType: "copy", edgeLabel: "复制" });
+    }
+
+    function handleGamma(node, block) {
+      var target = state.deck.length ? state.deck[state.deck.length - 1]
+        : (state.hand.length ? state.hand[state.hand.length - 1] : null);
+      if (!target) { appendNote(node, "牌库与手牌为空，未复制"); return; }
+      var rec = recursionFor(target.spell, node.recursionLevel);
+      if (rec < 0) { appendNote(node, "目标递归等级超限，未复制"); return; }
+      invokeCard(target, node, block, rec, { edgeType: "copy", edgeLabel: "复制" });
+    }
+
+    function handleTau(node, block) {
+      var d1 = state.deck.length > 0 ? state.deck[0] : null;
+      var d2 = state.deck.length > 1 ? state.deck[1] : null;
+      if (!d1) { appendNote(node, "牌库为空，未复制"); return; }
+      var r1 = recursionFor(d1.spell, node.recursionLevel);
+      if (r1 >= 0) invokeCard(d1, node, block, r1, { edgeType: "copy", edgeLabel: d2 ? "1" : "复制" });
+      else appendNote(node, "第 1 个目标递归等级超限，未复制");
+      if (d2) {
+        var r2 = recursionFor(d2.spell, node.recursionLevel);
+        if (r2 >= 0) invokeCard(d2, node, block, r2, { edgeType: "copy", edgeLabel: "2" });
+        else appendNote(node, "第 2 个目标递归等级超限，未复制");
+      }
+    }
+
+    function handleMuPhiSigma(node, block, kind) {
+      var type = kind === "mu" ? "投射修正" : (kind === "phi" ? "投射物" : "静态投射物");
+      var savedDelay = block.delayRaw;
+      var savedRecharge = state.rechargeAcc;
+      var savedMana = state.mana;
+      var savedCastCost = state.castCost;
+      ["discard", "hand", "deck"].forEach(function (zoneName) {
+        var arr = state[zoneName];
+        for (var i = 0; i < arr.length && !state.stop; i++) {
+          var card = arr[i];
+          if (!card || !card.spell || card.spell.type !== type) continue;
+          var rec = recursionFor(card.spell, node.recursionLevel);
+          if (rec < 0) continue;
+          state.dontDrawActions = true;
+          invokeCard(card, node, block, rec, { edgeType: "copy", edgeLabel: "复制" });
+          state.dontDrawActions = false;
+        }
       });
+      block.delayRaw = savedDelay;
+      state.rechargeAcc = savedRecharge;
+      state.mana = savedMana;
+      state.castCost = savedCastCost;
+      if (kind === "mu" || kind === "sigma") {
+        drawActions(1, true, node, block, { edgeType: "draw" });
+      }
+    }
+
+    function handleOmega(node, block) {
+      var recLevel = node.recursionLevel;
+      var zones = ["discard", "hand", "deck"];
+      var skippedRecursion = 0;
+      for (var zi = 0; zi < zones.length && !state.stop; zi++) {
+        var zoneName = zones[zi];
+        var arr = state[zoneName];
+        for (var i = 0; i < arr.length && !state.stop; i++) {
+          var card = arr[i];
+          if (!card || !card.spell) continue;
+          if (zoneName === "hand" && card.spell._cls.recursive) continue;
+          if ((zoneName === "discard" || zoneName === "deck") && card.id === "RESET") continue;
+          var rec = recursionFor(card.spell, recLevel);
+          if (rec < 0) { skippedRecursion++; continue; }
+          state.dontDrawActions = true;
+          invokeCard(card, node, block, rec, { edgeType: "copy", edgeLabel: "复制" });
+          state.dontDrawActions = false;
+        }
+      }
+      if (skippedRecursion > 0) {
+        appendNote(node, "有 " + skippedRecursion + " 个目标因递归等级超限未被复制");
+      }
+    }
+
+    function handleZeta(node, block) {
+      node.isRandom = true;
+      if (otherWandSpells.length > 0) {
+        var id = otherWandSpells[Math.floor(rng() * otherWandSpells.length)];
+        var spell = spellById(id);
+        if (spell) {
+          var rec = recursionFor(spell, node.recursionLevel);
+          if (rec >= 0) {
+            state.dontDrawActions = true;
+            invokeSpell(spell, null, node, block, {
+              edgeType: "copy",
+              edgeLabel: "随机外杖",
+              recursionLevel: rec,
+              isRandom: true,
+              isRandomExternal: true,
+              note: "来自另一根法杖"
+            });
+            state.dontDrawActions = false;
+          }
+        }
+      } else {
+        appendNote(node, "没有其他法杖可供复制");
+      }
+      drawActions(1, true, node, block, { edgeType: "draw" });
+    }
+
+    function handleDuplicate(node, block) {
+      var handRef = state.hand;
+      var handCount = handRef.length;
+      for (var i = 0; i < handRef.length && i < handCount && !state.stop; i++) {
+        var card = handRef[i];
+        if (!card || !card.spell) continue;
+        if (card.id === "DUPLICATE") continue;
+        var rec = recursionFor(card.spell, node.recursionLevel);
+        if (rec < 0) continue;
+        invokeCard(card, node, block, rec, { edgeType: "copy", edgeLabel: "复制" });
+      }
+      drawActions(1, true, node, block, { edgeType: "draw" });
+    }
+
+    function cardAtDeckOrDiscard(index, datasize) {
+      if (!(datasize > 0) || index < 1) return null;
+      var dlen = state.deck.length;
+      if (index <= dlen) return state.deck[index - 1] || null;
+      var di = index - dlen - 1;
+      return state.discard[di] || null;
+    }
+
+    function pickRandomDeckCard(recLevel, datasize) {
+      if (!(datasize > 0)) return null;
+      var rnd = 1 + Math.floor(rng() * datasize);
+      var data = cardAtDeckOrDiscard(rnd, datasize);
+      var checks = 0;
+      var rec = data ? recursionFor(data.spell, recLevel) : recLevel;
+      while (data && (rec === -1 || (data.usesRemaining !== null && data.usesRemaining === 0)) && checks < datasize) {
+        rnd = (rnd % datasize) + 1;
+        checks++;
+        data = cardAtDeckOrDiscard(rnd, datasize);
+        rec = data ? recursionFor(data.spell, recLevel) : recLevel;
+      }
+      if (data && rec > -1 && (data.usesRemaining === null || data.usesRemaining !== 0)) {
+        return { card: data, rec: rec };
+      }
+      return null;
+    }
+
+    function useUpOne(card) {
+      if (!card) return;
+      if (card.usesRemaining !== null && card.usesRemaining > 0) {
+        card.usesRemaining -= 1;
+      }
+    }
+
+    function handleDrawRandom(node, block, kind) {
+      node.isRandom = true;
+      var datasize = state.deck.length + state.discard.length;
+      if (datasize <= 0) return;
+      if (kind === "draw_3_random") {
+        for (var i = 0; i < 3 && !state.stop; i++) {
+          var pick = pickRandomDeckCard(node.recursionLevel, datasize);
+          if (!pick) continue;
+          node.isRandom = true;
+          invokeCard(pick.card, node, block, pick.rec, {
+            edgeType: "copy", edgeLabel: "随机", isRandom: true
+          });
+          useUpOne(pick.card);
+        }
+        return;
+      }
+      var one = pickRandomDeckCard(node.recursionLevel, datasize);
+      if (!one) return;
+      if (kind === "draw_random_x3") {
+        for (var j = 0; j < 3 && !state.stop; j++) {
+          invokeCard(one.card, node, block, one.rec, {
+            edgeType: "copy", edgeLabel: "随机 ×3", isRandom: true
+          });
+        }
+      } else {
+        invokeCard(one.card, node, block, one.rec, {
+          edgeType: "copy", edgeLabel: "随机", isRandom: true
+        });
+      }
+      useUpOne(one.card);
+    }
+
+    function handleCopy(node, block, kind) {
+      if (kind === "alpha") handleAlpha(node, block);
+      else if (kind === "gamma") handleGamma(node, block);
+      else if (kind === "tau") handleTau(node, block);
+      else if (kind === "mu" || kind === "phi" || kind === "sigma") handleMuPhiSigma(node, block, kind);
+      else if (kind === "omega") handleOmega(node, block);
+      else if (kind === "zeta") handleZeta(node, block);
+      else if (kind === "duplicate") handleDuplicate(node, block);
+      else if (kind === "draw_random" || kind === "draw_3_random" || kind === "draw_random_x3") {
+        handleDrawRandom(node, block, kind);
+      }
+    }
+
+    function handleRandomAction(node, block, filterType) {
+      node.isRandom = true;
+      var count = SPELLS.length;
+      if (count <= 0) return;
+      var chosen = null;
+      var chosenRec = 0;
+      var usable = false;
+      var typeOk = false;
+      var safety = 0;
+
+      // The game picks once, then retries up to 100 times while the picked
+      // action is unusable (unlocked flag, recursion limit, or, for the typed
+      // variants, action type).  If all picks fail it still invokes the last
+      // picked action with its computed recursion value.
+      chosen = SPELLS[Math.floor(rng() * count)] || null;
+      if (chosen) {
+        chosenRec = recursionFor(chosen, node.recursionLevel);
+        usable = spellIsUnlocked(chosen);
+        typeOk = !filterType || filterType === "任何" || chosen.type === filterType;
+      }
+      while (safety < 100 && chosen && (chosenRec === -1 || !usable || !typeOk)) {
+        chosen = SPELLS[Math.floor(rng() * count)] || null;
+        if (chosen) {
+          chosenRec = recursionFor(chosen, node.recursionLevel);
+          usable = spellIsUnlocked(chosen);
+          typeOk = !filterType || filterType === "任何" || chosen.type === filterType;
+        }
+        safety++;
+      }
+      if (!chosen) { appendNote(node, "随机动作表为空"); return; }
+      node.randomAttempts = safety + 1;
+      node.randomFallback = !!(chosenRec === -1 || !usable || !typeOk);
+      if (node.randomFallback) {
+        appendNote(node, "随机重选达到上限，按游戏逻辑仍调用最后一次选中的动作");
+      }
+      invokeSpell(chosen, null, node, block, {
+        edgeType: "copy",
+        edgeLabel: "随机",
+        recursionLevel: chosenRec,
+        isRandom: true,
+        allowNegativeRecursion: true
+      });
+    }
+
+    function handleTrigger(node, block) {
+      if (block) block.hasProjectile = true;
+      var payloadBlock = makeBlock(true, node);
+      node.payloadBlock = payloadBlock;
+      var edgeType = node.cls && node.cls.triggerKind === "stored" ? "store" : "trigger";
+      drawActions(node.cls.triggerDraw || 0, true, node, payloadBlock, { edgeType: edgeType });
+    }
+
+    function handleAddTrigger(node, block) {
+      var howMany = 1;
+      var dataCard = state.deck.length > 0 ? state.deck[0] : null;
+      while (dataCard && state.deck.length >= howMany &&
+        ["投射修正", "被动", "其他", "多重释放"].indexOf(dataCard.spell.type) >= 0) {
+        if (dataCard.spell.type === "投射修正" &&
+          (dataCard.usesRemaining === null || dataCard.usesRemaining !== 0) &&
+          dataCard.id !== "ADD_TRIGGER" && dataCard.id !== "ADD_TIMER" && dataCard.id !== "ADD_DEATH_TRIGGER") {
+          state.dontDrawActions = true;
+          invokeCard(dataCard, node, block, 0, {
+            edgeType: "copy", edgeLabel: "复制", note: "追加触发扫描到的修正：免费调用"
+          });
+          state.dontDrawActions = false;
+        }
+        howMany++;
+        dataCard = state.deck[howMany - 1] || null;
+      }
+      if (!dataCard) {
+        appendNote(node, "牌库中没有可追加触发的目标");
+        return;
+      }
+      var targetSpell = dataCard.spell;
+      var targetRelated = targetSpell._cls.relatedCount || 0;
+      if (!targetRelated || (dataCard.usesRemaining !== null && dataCard.usesRemaining === 0)) {
+        appendNote(node, targetRelated ? "目标使用次数为 0，未追加触发" : "目标没有相关投射体，未追加触发");
+        return;
+      }
+
+      // From the top of the deck down to and including the target.
+      for (var i = 0; i < howMany; i++) {
+        if (state.deck.length) state.discard.push(state.deck.shift());
+      }
+
+      var valid = false;
+      for (var j = 0; j < state.deck.length; j++) {
+        var checkCard = state.deck[j];
+        if (checkCard && isPayloadCandidate(checkCard.spell)) { valid = true; break; }
+      }
+
+      if (dataCard.usesRemaining !== null && dataCard.usesRemaining > 0) {
+        dataCard.usesRemaining -= 1;
+      }
+
+      if (valid) {
+        var carrier = createSpellNode(dataCard, node, block, "trigger", "", {
+          isCopy: true,
+          recursionLevel: 0,
+          skipTiming: true,
+          spell: targetSpell,
+          actionMode: "carrier",
+          note: "追加触发载体：只生成目标的基础投射体，目标自身效果、时序与自带触发均不应用"
+        });
+        if (carrier) {
+          carrier.isCarrier = true;
+          carrier.isCopy = true;
+          carrier.relatedCount = targetRelated;
+          block.hasProjectile = true;
+          for (var c = 0; c < targetRelated && !state.stop; c++) {
+            var payloadBlock = makeBlock(true, node);
+            drawActions(1, true, carrier, payloadBlock, { edgeType: "trigger" });
+          }
+        }
+        appendNote(node, "追加触发成功：目标 " + targetSpell.name + "，每个相关投射体各抽 1 次载荷");
+      } else {
+        state.dontDrawActions = true;
+        invokeCard(dataCard, node, block, 0, {
+          edgeType: "copy", edgeLabel: "复制", note: "追加触发：目标之后没有载荷，目标被禁抽调用"
+        });
+        state.dontDrawActions = false;
+        appendNote(node, "追加触发：目标有效但之后没有载荷");
+      }
+    }
+
+    function divideIterLimit(n) {
+      if (n === 2) return 5;
+      if (n === 3 || n === 4) return 4;
+      return 3;
+    }
+
+    function handleDivide(node, block, opts) {
+      var n = node.cls.divide || 2;
+      var iteration = (opts && opts.iteration) || 1;
+      var iterMax = iteration;
+      var target = state.deck.length > 0 ? (state.deck[iteration - 1] || null) : null;
+      var count = n;
+      if (iteration >= divideIterLimit(n)) count = 1;
+      var rec = target ? recursionFor(target.spell, node.recursionLevel) : -1;
+      if (target && rec >= 0 && (target.usesRemaining === null || target.usesRemaining !== 0)) {
+        var savedDelay = block.delayRaw;
+        var savedRecharge = state.rechargeAcc;
+        for (var i = 0; i < count && !state.stop; i++) {
+          if (i === 0) state.dontDrawActions = true;
+          var child = invokeCard(target, node, block, rec, {
+            edgeType: "divide",
+            edgeLabel: count > 1 ? String(i + 1) : "复制",
+            recursionLevel: rec,
+            iteration: iteration + 1,
+            note: "一分为" + n
+          });
+          state.dontDrawActions = false;
+          if (child && child.actionReturn != null) iterMax = child.actionReturn;
+        }
+        if (target.usesRemaining !== null && target.usesRemaining > 0) target.usesRemaining -= 1;
+        if (iteration === 1) {
+          block.delayRaw = savedDelay;
+          state.rechargeAcc = savedRecharge;
+          for (var d = 0; d < iterMax; d++) {
+            if (state.deck.length) state.discard.push(state.deck.shift());
+          }
+        }
+      }
+      node.actionReturn = iterMax;
+      return iterMax;
+    }
+
+    function handleBurstX(node, block) {
+      var n = state.deck.length;
+      if (n > 0) drawActions(n, true, node, block, { edgeType: "multicast" });
+    }
+
+    function handleCondition(node, block) {
+      var id = node.spellId;
+      if (id === "IF_END" || id === "IF_ELSE") {
+        drawActions(1, true, node, block, { edgeType: "draw" });
+        return;
+      }
+      var doskip = false;
+      if (id === "IF_ENEMY") doskip = conditionEnemies < 15;
+      else if (id === "IF_PROJECTILE") doskip = conditionProjectiles < 20;
+      else if (id === "IF_HP") doskip = conditionHp > 0.25;
+      else if (id === "IF_HALF") {
+        doskip = state.ifHalfStatus === 1;
+        state.ifHalfStatus = state.ifHalfStatus ? 0 : 1;
+      }
+      var discardedCount = 0;
+      if (state.deck.length > 0) {
+        var endpoint = -1;
+        var elsepoint = -1;
+        for (var i = 0; i < state.deck.length; i++) {
+          var v = state.deck[i];
+          if (!v) continue;
+          var vid = v.id;
+          if (vid && vid.indexOf("IF_") === 0 && vid !== "IF_END" && vid !== "IF_ELSE") {
+            endpoint = -1;
+            break;
+          }
+          if (vid === "IF_ELSE") {
+            endpoint = i + 1;
+            elsepoint = i + 1;
+          }
+          if (vid === "IF_END") {
+            endpoint = i + 1;
+            break;
+          }
+        }
+        var envelopeMin = 1;
+        var envelopeMax = 1;
+        if (doskip) {
+          if (elsepoint > 0) envelopeMax = elsepoint;
+          else if (endpoint > 0) envelopeMax = endpoint;
+          for (var k = 0; k < envelopeMax; k++) {
+            if (state.deck.length) {
+              state.discard.push(state.deck.shift());
+              discardedCount++;
+            }
+          }
+        } else if (elsepoint > 0) {
+          envelopeMin = elsepoint;
+          envelopeMax = endpoint > 0 ? endpoint : state.deck.length;
+          var iterations = envelopeMax - envelopeMin + 1;
+          for (var k2 = 0; k2 < iterations; k2++) {
+            if (state.deck.length >= envelopeMin) {
+              var removed = state.deck.splice(envelopeMin - 1, 1)[0];
+              if (removed) {
+                state.discard.push(removed);
+                discardedCount++;
+              }
+            }
+          }
+        }
+      }
+      appendNote(node, (doskip ? "条件成立，跳过后续" : "条件不成立，不跳过") +
+        (discardedCount ? "；直接丢弃 " + discardedCount + " 张牌" : ""));
+      drawActions(1, true, node, block, { edgeType: "draw" });
+    }
+
+    function handleReset(node, block) {
+      state.castResetCount++;
+      state.resetCount++;
+      state.refreshCount++;
+      state.resetSeen = true;
+      state.anyReset = true;
+      for (var i = 0; i < state.hand.length; i++) state.discard.push(state.hand[i]);
+      for (var j = 0; j < state.deck.length; j++) state.discard.push(state.deck[j]);
+      state.hand = [];
+      state.deck = [];
+      for (var k = 0; k < state.discard.length; k++) {
+        if (state.discard[k].isAlwaysCopy) state.discard[k].isAlwaysCopy = false;
+      }
+      var firstReset = !state.forceStopDraws;
+      if (firstReset) {
+        state.forceStopDraws = true;
+        refillDeckFromDiscard();
+      }
+      updateNodeSnapshot(node);
+    }
+
+    function settleHandAtEndOfCast() {
       var kept = [];
       state.hand.forEach(function (card) {
         var spell = card.spell;
-        if (card.isAlwaysCopy) {
-          // 始终施放的复制品：直接抹消，不结算次数、不进弃牌堆。
-          return;
-        }
+        if (card.isAlwaysCopy) return;
         if (card.usesRemaining !== null && card.usesRemaining > 0) {
-          var spends = (spell.type === "实用" || spell.type === "其他" || hasCore);
-          if (spends) card.usesRemaining -= 1;
+          if (state.gotProjectiles || spell.type === "实用" || spell.type === "其他") {
+            card.usesRemaining -= 1;
+          }
         }
-        // 树节点上的使用次数徽章展示这次施法结算后的剩余次数（与实际弃牌一致）。
         if (card._drawNode) card._drawNode.usesAfter = card.usesRemaining;
-        if (card.usesRemaining !== null && card.usesRemaining <= 0) {
-          // 刚耗尽的手牌被抹消，不进入弃牌堆。
-          return;
-        }
+        if (card.usesRemaining !== null && card.usesRemaining <= 0) return;
         kept.push(card);
       });
       if (kept.length) Array.prototype.push.apply(state.discard, kept);
       state.hand = [];
-    }
-
-    /**
-     * 魔杖刷新（刷新环）的牌区转移。
-     * 第一次刷新：把手牌、牌库（以及已有弃牌堆）中的牌重新装填回牌库；
-     * 若本次施法还有剩余抽取数，会继续从新牌库抽取。
-     * 第二次刷新：只移入弃牌堆而不重新装填，并强制结束本次预载。
-     * 刷新后的牌库恢复为法术槽位顺序（乱序杖还会重新洗牌）。
-     */
-    function performWandRefresh(count) {
-      var combined = state.discard.concat(state.hand, state.deck);
-      state.discard = [];
-      state.hand = [];
-      state.deck = [];
-      combined.forEach(function (card) {
-        // 被刷新环放回牌库的始终施放副本从此成为普通法术牌。
-        if (card.isAlwaysCopy) card.isAlwaysCopy = false;
-      });
-      if (count === 1) {
-        combined.sort(function (a, b) {
-          var ai = (typeof a.slotIndex === "number") ? a.slotIndex : 1e9;
-          var bi = (typeof b.slotIndex === "number") ? b.slotIndex : 1e9;
-          return ai - bi;
-        });
-        if (shuffle) shuffleInPlace(combined, rng);
-        state.deck = combined;
-      } else {
-        state.discard = combined;
-        state.forceStopDraws = true;
-      }
-      state.wrapBlocked = true;
-      state.resetSeen = true;
-    }
-
-    function visibleBudget(node, budget) {
-      if (!node || !node.isAlways) return budget;
-      // 始终施放阶段：恰好 1 抽的抽取被禁用；多于 1 抽的仍可继续。
-      if (budget === 1) return 0;
-      return budget;
-    }
-
-    function allLiveCards() {
-      return state.discard.concat(state.hand, state.deck);
-    }
-
-    function cardByIdOrSelf(node) {
-      return node && node.card;
-    }
-
-    function chooseRandom(arr) {
-      if (!arr || arr.length === 0) return null;
-      return arr[Math.floor(rng() * arr.length)];
-    }
-
-    function targetFromLibrary(typeFilter) {
-      var pool = SPELLS.filter(function (s) {
-        return !typeFilter || s.type === typeFilter;
-      });
-      return chooseRandom(pool);
-    }
-
-    function copyEdgeLabel(index, total, simpleLabel) {
-      if (total > 1) return String(index);
-      return simpleLabel || "复制";
-    }
-
-    function addCopyTargets(parent, block, targets, opts) {
-      opts = opts || {};
-      targets = targets || [];
-      var made = [];
-      var total = targets.length;
-      var offset = opts.labelOffset || 0;
-      for (var i = 0; i < targets.length; i++) {
-        if (state.stop) break;
-        if (!canAddNode()) break;
-        var t = targets[i];
-        if (!t) continue;
-        var card = t.card;
-        var spell = card ? card.spell : t.spell;
-        if (!spell) continue;
-        var copyDepth = (opts.copyDepth || 0) + 1;
-        var suppress = !!opts.suppressOwnDraw;
-        if (copyDepth > CONFIG.maxCopyDepth) {
-          suppress = true;
-        }
-        var node = createSpellNode(card || { spell: spell, usesRemaining: null }, parent, block,
-          opts.edgeType || "copy", copyEdgeLabel(i + 1 + offset, total + offset, opts.simpleLabel), {
-            isCopy: true,
-            copyDepth: copyDepth,
-            suppressOwnDraw: suppress
-          });
-        if (!node) break;
-        node.isRandom = !!t.random || !!opts.random;
-        node.isRandomExternal = !!t.randomExternal;
-        node.isSimplified = !!opts.simplified;
-        node.note = t.note || opts.note || "";
-        if (!suppress && !opts.doNotPopulate) populateNode(node, block, { isCopy: true });
-        made.push(node);
-      }
-      return made;
-    }
-
-    function collectTargetsByKind(kind, node) {
-      var excludeUid = node && node.card ? node.card.uid : null;
-      var all = [];
-      function pushCard(c, arr) {
-        if (!c) return;
-        if (excludeUid !== null && c.uid === excludeUid) return;
-        arr.push({ card: c });
-      }
-      if (kind === "alpha") {
-        var d = state.discard.filter(function (c) { return !excludeUid || c.uid !== excludeUid; });
-        if (d.length) return [{ card: d[0] }];
-        var h = state.hand.filter(function (c) { return !excludeUid || c.uid !== excludeUid; });
-        if (h.length) return [{ card: h[0] }];
-        return [];
-      }
-      if (kind === "gamma") {
-        var dk = state.deck.filter(function (c) { return !excludeUid || c.uid !== excludeUid; });
-        if (dk.length) return [{ card: dk[dk.length - 1] }];
-        var hh = state.hand.filter(function (c) { return !excludeUid || c.uid !== excludeUid; });
-        if (hh.length) return [{ card: hh[hh.length - 1] }];
-        return [];
-      }
-      if (kind === "tau") {
-        var deck2 = state.deck.filter(function (c) { return !excludeUid || c.uid !== excludeUid; });
-        return deck2.slice(0, 2).map(function (c) { return { card: c }; });
-      }
-      if (kind === "mu" || kind === "phi" || kind === "sigma") {
-        var type = kind === "mu" ? "投射修正" : (kind === "phi" ? "投射物" : "静态投射物");
-        state.discard.forEach(function (c) { if (c.spell.type === type) pushCard(c, all); });
-        state.hand.forEach(function (c) { if (c.spell.type === type) pushCard(c, all); });
-        state.deck.forEach(function (c) { if (c.spell.type === type) pushCard(c, all); });
-        return all;
-      }
-      if (kind === "omega") {
-        var zones = state.discard.concat(state.hand, state.deck);
-        zones.forEach(function (c) {
-          if (c.uid === excludeUid) return;
-          if (RECURSIVE_COPY_IDS[c.id]) return;
-          all.push({ card: c });
-        });
-        return all;
-      }
-      if (kind === "duplicate") {
-        state.hand.forEach(function (c) {
-          if (c.uid === excludeUid) return;
-          if (c.id === "DUPLICATE") return;
-          all.push({ card: c });
-        });
-        return all;
-      }
-      return [];
-    }
-
-    function eligibleRandomCards(node) {
-      var excludeUid = node && node.card ? node.card.uid : null;
-      return state.discard.concat(state.hand, state.deck).filter(function (c) {
-        if (excludeUid !== null && c.uid === excludeUid) return false;
-        return c.usesRemaining === null || c.usesRemaining > 0;
-      });
-    }
-
-    function handleCopySpell(node, block) {
-      var kind = node.cls.copyKind;
-      if (!kind) return;
-      var targets = [];
-      var suppress = false;
-      var simpleLabel = "复制";
-      var edgeType = "copy";
-      var doNotPopulate = false;
-      var copiedCount = 0;
-
-      if (kind === "alpha" || kind === "gamma" || kind === "tau" || kind === "draw_random" ||
-          kind === "draw_3_random" || kind === "draw_random_x3") {
-        if (kind === "draw_random" || kind === "draw_3_random" || kind === "draw_random_x3") {
-          var times = kind === "draw_3_random" ? 3 : 1;
-          var picks = [];
-          for (var i = 0; i < times; i++) {
-            var pool = eligibleRandomCards(node);
-            var pick = chooseRandom(pool);
-            if (!pick) break;
-            if (pick.usesRemaining !== null) pick.usesRemaining--;
-            picks.push({ card: pick, note: "随机复制" });
-          }
-          if (kind === "draw_random_x3" && picks.length) {
-            var one = picks[0].card;
-            targets = [{ card: one, note: "随机复制 ×3" }, { card: one, note: "随机复制 ×3" }, { card: one, note: "随机复制 ×3" }];
-            suppress = true;
-          } else {
-            targets = picks.map(function (p, idx) {
-              return { card: p.card, note: "随机复制" };
-            });
-            if (kind === "draw_3_random") {
-              targets = targets.map(function (t, idx) { t.note = "随机复制 " + (idx + 1); return t; });
-            }
-          }
-          simpleLabel = "随机";
-          edgeType = "copy";
-        } else {
-          targets = collectTargetsByKind(kind, node);
-          simpleLabel = kind === "tau" ? "复制" : "复制";
-        }
-      } else if (kind === "mu" || kind === "phi" || kind === "sigma" || kind === "omega" || kind === "duplicate") {
-        targets = collectTargetsByKind(kind, node);
-        suppress = true;
-        doNotPopulate = true;
-        simpleLabel = "复制";
-        if (targets.length > CONFIG.maxBulkCopies) {
-          targets = targets.slice(0, CONFIG.maxBulkCopies);
-          node.isSimplified = true;
-          node.note = "复制数量较多，仅展开前 " + CONFIG.maxBulkCopies + " 个（简化）";
-        }
-      } else if (kind === "zeta") {
-        var s = targetFromLibrary(null);
-        if (s) targets = [{ spell: s, randomExternal: true, note: "另一根法杖的随机法术（简化）" }];
-        suppress = true;
-        doNotPopulate = true;
-        simpleLabel = "随机外杖";
-        node.isRandom = true;
-        node.isRandomExternal = true;
-        node.isSimplified = true;
-        node.note = "泽塔：跨法杖随机复制（本模拟器只看当前法杖，简化）";
-      }
-
-      if (targets.length) {
-        var made = addCopyTargets(node, block, targets, {
-          edgeType: edgeType,
-          simpleLabel: simpleLabel,
-          suppressOwnDraw: suppress,
-          doNotPopulate: doNotPopulate,
-          simplified: (kind === "omega" || kind === "zeta"),
-          note: kind === "zeta" ? "跨法杖随机复制（简化）" : ""
-        });
-        copiedCount = made.length;
-      }
-
-      // Mu / Sigma / Duplicate 在复制之后还有一次普通的 1 抽。
-      if (kind === "mu" || kind === "sigma" || kind === "duplicate") {
-        var extra = visibleBudget(node, 1);
-        if (extra > 0) {
-          drawChildren(node, block, extra, "draw", {});
-        }
-      }
-      if (!targets.length) {
-        node.isSimplified = true;
-        if (!node.note) node.note = "没有可复制的目标";
-      }
-      return copiedCount;
-    }
-
-    function handleRandomLib(node, block) {
-      var type = node.cls.randomLib;
-      var filter = type === "任何" ? null : type;
-      var s = targetFromLibrary(filter);
-      if (s) {
-        addCopyTargets(node, block, [{ spell: s, note: "随机法术" }], {
-          edgeType: "copy",
-          simpleLabel: "随机",
-          suppressOwnDraw: true,
-          doNotPopulate: true,
-          random: true,
-          simplified: true
-        });
-        node.isRandom = true;
-        node.isSimplified = true;
-        node.note = "随机施放：" + s.name + "（简化，不再展开该法术）";
-      }
-    }
-
-    function handleTriggerPayload(node, block) {
-      if (!node.cls.triggerKind) return;
-      var payloadBlock = makeBlock(true, node);
-      node.payloadBlock = payloadBlock;
-      var budget = visibleBudget(node, node.cls.effectiveDraw || node.spell.draw || 1);
-      if (budget > 0) {
-        drawChildren(node, payloadBlock, budget, node.cls.payloadEdgeType || "trigger", {});
-      }
-    }
-
-    function handleAddTrigger(node, block) {
-      // 追加触发：先找目标，再给目标挂 1 抽载荷。
-      var kind = node.cls.addTrigger;
-      var budget = visibleBudget(node, 1);
-      if (budget <= 0) {
-        node.isSimplified = true;
-        node.note = "始终施放中的追加触发：1 抽被禁用（简化）";
-        return;
-      }
-      var res = attemptDrawCard(node, block, "draw", "目标", {
-        suppressOwnDraw: true,
-        freeMana: true,
-        skipTiming: true
-      });
-      if (!res || res.status !== "ok") {
-        node.isSimplified = true;
-        if (!node.note) node.note = "没有找到追加触发的目标";
-        return;
-      }
-      var target = res.node;
-      target.isSimplified = true;
-      target.note = "追加触发目标：自身延迟/充能/抽取/蓝耗按简化处理";
-      if (target.type === "投射物" || target.type === "静态投射物") {
-        var payloadBlock = makeBlock(true, node);
-        node.payloadBlock = payloadBlock;
-        target.addedTriggerKind = kind;
-        // 追加触发的载荷固定在目标下面，使用 1 抽。
-        drawChildren(target, payloadBlock, 1, kind === "expiration" ? "trigger" : "trigger", {});
-      }
-      node.isSimplified = true;
-      if (!node.note) node.note = "追加触发（近似展开）";
-    }
-
-    function handleDivide(node, block) {
-      var n = node.cls.divide || 2;
-      var budget = visibleBudget(node, 1);
-      if (budget <= 0) {
-        node.isSimplified = true;
-        node.note = "始终施放中的一分为多：1 抽被禁用（简化）";
-        return;
-      }
-      var res = attemptDrawCard(node, block, "divide", "1", {
-        suppressOwnDraw: true,
-        skipTiming: false,
-        freeMana: false
-      });
-      if (!res || res.status !== "ok") {
-        node.isSimplified = true;
-        if (!node.note) node.note = "没有找到一分为多的目标";
-        return;
-      }
-      var target = res.node;
-      target.isSimplified = true;
-      target.note = "一分为多目标：复制体按简化处理（忽略时序/蓝耗）";
-      // 目标本身已经作为第 1 个孩子，补出 n-1 个复制体。
-      var copies = [];
-      for (var i = 1; i < n; i++) copies.push({ card: res.card, note: "一分为多复制体" });
-      addCopyTargets(node, block, copies, {
-        edgeType: "divide",
-        simpleLabel: "分裂",
-        suppressOwnDraw: true,
-        doNotPopulate: true,
-        simplified: true,
-        copyDepth: 1,
-        labelOffset: 1
-      });
-      node.isSimplified = true;
-      if (!node.note) node.note = "一分为" + n + "：目标 + 复制体（简化）";
-    }
-
-    function handleBurstX(node, block) {
-      // 穷尽施法：施放牌库中剩余的所有法术。
-      var label = 1;
-      var safety = 0;
-      while (state.deck.length > 0 && !state.stop && !state.forceStopDraws) {
-        if (state.nodeCount >= CONFIG.maxNodes) {
-          markTruncated("节点数量达到上限（" + CONFIG.maxNodes + "）");
-          break;
-        }
-        var res = attemptDrawCard(node, block, "multicast", label, {});
-        if (!res) break;
-        if (res.status === "skip") {
-          safety++;
-          if (safety > CONFIG.maxSkipAttempts) {
-            markTruncated("无效抽取次数过多");
-            break;
-          }
-          continue;
-        }
-        label++;
-      }
-      node.isSimplified = true;
-      node.note = "穷尽施法：同时施放牌库中剩余的全部法术";
-    }
-
-    function populateCopyNode(node, block) {
-      if (!node || node.kind !== "spell") return;
-      if (node.suppressOwnDraw) return;
-      if (node.copyDepth > CONFIG.maxCopyDepth) {
-        node.isSimplified = true;
-        if (!node.note) node.note = "复制递归过深，停止展开（简化）";
-        return;
-      }
-      var cls = node.cls;
-      if (cls.triggerKind) {
-        handleTriggerPayload(node, block);
-        return;
-      }
-      if (cls.addTrigger || cls.divide || cls.copyKind || cls.randomLib ||
-          cls.isReset || cls.isBurstX) {
-        node.isSimplified = true;
-        if (!node.note) node.note = "复制的特殊法术不继续展开（简化）";
-        return;
-      }
-      if (cls.effectiveDraw > 0) {
-        var budget = cls.effectiveDraw;
-        if (node.spell.type === "多重释放") {
-          drawChildren(node, block, budget, "multicast", {});
-        } else {
-          drawChildren(node, block, budget, "draw", {});
-        }
-      }
-    }
-
-    function populateNode(node, block, opts) {
-      if (!node || node.kind !== "spell") return;
-      if (state.stop) return;
-      if (node.suppressOwnDraw) return;
-      if (node.isCopy) {
-        populateCopyNode(node, block);
-        return;
-      }
-      var cls = node.cls;
-      if (cls.isReset) {
-        state.resetCount++;
-        performWandRefresh(state.resetCount);
-        node.isSimplified = true;
-        node.note = state.resetCount === 1
-          ? "魔杖刷新：按槽位顺序重装牌库，剩余抽取会继续从新牌库抽取；本模拟器在本次施法后结束本轮（后续连续施法/充能仍为简化）"
-          : "本施法第二次魔杖刷新：移入弃牌堆、不再回绕，并强制结束预载（简化）";
-        updateNodeSnapshot(node);
-        return;
-      }
-      if (cls.isBurstX) {
-        handleBurstX(node, block);
-        return;
-      }
-      if (cls.addTrigger) {
-        handleAddTrigger(node, block);
-        return;
-      }
-      if (cls.divide) {
-        handleDivide(node, block);
-        return;
-      }
-      if (cls.copyKind) {
-        handleCopySpell(node, block);
-        return;
-      }
-      if (cls.randomLib) {
-        handleRandomLib(node, block);
-        return;
-      }
-      if (cls.triggerKind) {
-        handleTriggerPayload(node, block);
-        return;
-      }
-      if (cls.isCondition) {
-        node.isSimplified = true;
-        node.note = "条件法术：默认按可执行处理（简化）";
-      }
-      if (cls.isRandom) {
-        node.isRandom = true;
-      }
-      var budget = cls.effectiveDraw || 0;
-      if (budget > 0) {
-        var visible = visibleBudget(node, budget);
-        if (visible > 0) {
-          if (node.spell.type === "多重释放") drawChildren(node, block, visible, "multicast", {});
-          else drawChildren(node, block, visible, "draw", {});
-        }
-      }
     }
 
     function executeAlwaysCard(card, castNode, block) {
@@ -1155,20 +1363,28 @@
       var node = createSpellNode(copyCard, castNode, block, "always", "始终", {
         isCopy: false,
         isAlways: true,
-        suppressOwnDraw: false
+        recursionLevel: 0,
+        actionMode: "always"
       });
       if (!node) return null;
       node.isAlways = true;
       // 始终施放：正蓝耗不扣，负蓝耗仍回蓝。
-      if ((Number(spell.mana) || 0) < 0) {
-        state.mana -= (Number(spell.mana) || 0);
-        node.manaCharged = Number(spell.mana) || 0;
-        state.castCost += (Number(spell.mana) || 0);
+      if (spellMana(spell) < 0) {
+        var mana = spellMana(spell);
+        state.mana -= mana;
+        node.manaCharged = mana;
+        state.castCost += mana;
         state.minMana = Math.min(state.minMana, state.mana);
       } else {
         node.manaCharged = 0;
       }
-      populateNode(node, block, { isAlways: true });
+      if (isCoreSpell(spell)) state.gotProjectiles = true;
+      state.playingPermanentCard = true;
+      try {
+        executeAction(node, block, { mode: "always" });
+      } finally {
+        state.playingPermanentCard = false;
+      }
       return node;
     }
 
@@ -1197,20 +1413,26 @@
       state.wrapsThisCast = 0;
       state.resetSeen = false;
       state.resetCount = 0;
-      state.wrapBlocked = false;
+      state.castResetCount = 0;
       state.forceStopDraws = false;
+      state.dontDrawActions = false;
+      state.reloading = false;
+      state.playingPermanentCard = false;
+      state.gotProjectiles = false;
+      state.startReload = false;
       state.skipAttemptsCast = 0;
       recordNodeSnapshot(castNode);
 
       // 始终施放阶段：每根法杖最多 4 个，按槽位顺序从左到右。
       for (var i = 0; i < state.alwaysCards.length; i++) {
-        if (state.stop || state.forceStopDraws) break;
+        if (state.stop) break;
         executeAlwaysCard(state.alwaysCards[i], castNode, block);
       }
 
       // 法杖自身的“法术数/施放”相当于隐藏多重施放。
-      if (!state.stop && !state.forceStopDraws) {
-        drawChildren(castNode, block, spellsPerCast, "draw", {});
+      // Base wand draws never wrap (instant_reload_if_empty stays false).
+      if (!state.stop) {
+        drawActions(spellsPerCast, false, castNode, block, { edgeType: "draw" });
       }
 
       // 预载结束：overflow 被削去。
@@ -1265,9 +1487,6 @@
         var cast = runCast(casts.length + 1);
         if (!cast) break;
         if (state.truncated) break;
-        if (state.resetSeen) {
-          break;
-        }
         if (state.wrapThisCast) {
           // 回绕后本轮结束（充能）
           break;
@@ -1289,8 +1508,11 @@
     // 收尾：最后一块施放延迟与充能同时倒计时。
     var lastDelayFrames = casts.length ? casts[casts.length - 1].delayFrames : 0;
     var rechargeRawFrames = state.rechargeAcc;
-    var resetSkipped = state.resetSeen;
-    var effectiveRechargeFrames = resetSkipped ? 0 : Math.max(1, rechargeRawFrames);
+    // A refresh only refills the deck during the shot.  Held-fire casting
+    // continues from that refilled deck; the actual recharge still happens
+    // when the deck finally empties (or a wrap starts a reload).
+    var resetSkipped = false;
+    var effectiveRechargeFrames = Math.max(1, rechargeRawFrames);
     var finalWaitFrames = 0;
     if (casts.length) {
       if (resetSkipped) finalWaitFrames = lastDelayFrames;
@@ -1298,8 +1520,8 @@
     }
     var totalTimeSec = state.time + finalWaitFrames / 60;
     var finalMana = Math.min(manaMax, state.mana + manaCharge * (finalWaitFrames / 60));
-    var roundComplete = !state.truncated && (resetSkipped || state.wrapped || state.deck.length === 0);
-    var endReason = state.truncated ? "truncated" : (resetSkipped ? "reset" : (state.wrapped ? "wrap" : (state.deck.length === 0 ? "deck_empty" : "stopped")));
+    var roundComplete = !state.truncated && (state.wrapped || state.deck.length === 0);
+    var endReason = state.truncated ? "truncated" : (state.wrapped ? "wrap" : (state.deck.length === 0 ? "deck_empty" : "stopped"));
 
     var firstCast = casts.length ? casts[0] : null;
     var result = {
@@ -1348,6 +1570,8 @@
         cardsDrawn: state.cardsRemovedTotal,
         wrapped: state.wrapped,
         resetSkippedRecharge: resetSkipped,
+        refreshUsed: state.anyReset,
+        refreshCount: state.refreshCount,
         roundComplete: roundComplete,
         endReason: endReason,
         truncated: state.truncated || null,

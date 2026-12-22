@@ -24,6 +24,15 @@ const names = new Set();
 const combinedNames = new Set(curated.map(b => b.name));
 const pages = new Set();
 let truncated = 0;
+let resetLoopTruncated = 0;
+// These nine pre-existing giant formulas exceed the node limit even without a
+// Wand Refresh loop.  All other truncating formulas must contain RESET, since
+// held-fire refresh loops now continue until the cast/node cap.
+const knownGiant = new Set([
+  'wiki-formula-057', 'wiki-formula-070', 'wiki-formula-071',
+  'wiki-formula-318', 'wiki-formula-321', 'wiki-formula-352',
+  'wiki-formula-353', 'wiki-formula-369', 'wiki-formula-370'
+]);
 for (const b of formulas) {
   assert.strictEqual(b.origin, 'wiki-formula', 'origin: ' + b.id);
   assert.ok(b.id && !allIds.has(b.id), 'unique id: ' + b.id);
@@ -72,14 +81,22 @@ for (const b of formulas) {
     assert.ok(Number.isFinite(dps.baseDps), 'finite base DPS: ' + b.id);
     assert.ok(Number.isFinite(dps.critFactor), 'finite crit factor: ' + b.id);
   }
-  if (res.summary.truncated) truncated++;
+  if (res.summary.truncated) {
+    const hasReset = b.deck.concat(b.alwaysCast || []).includes('RESET');
+    assert.ok(hasReset || knownGiant.has(b.id),
+      'only RESET loops or known giant formulas may truncate: ' + b.id + ' -> ' + res.summary.truncated);
+    assert.ok(/上限/.test(res.summary.truncated), 'truncation should be caused by a documented cap: ' + b.id);
+    truncated++;
+    if (hasReset) resetLoopTruncated++;
+  }
 }
 assert.strictEqual(pages.size, 42, 'formula sources should cover 42 Wiki pages, got ' + pages.size);
 const cats = new Set(formulas.map(b => b.category));
 for (const cat of ['输出', '高伤', '机动', '传送', '跃迁', '生存', '功能', '机制', '终局']) {
   assert.ok(cats.has(cat), 'formula category present: ' + cat);
 }
-assert.ok(truncated <= 5, 'only a few giant/recursive Wiki formulas may truncate, got ' + truncated);
+assert.ok(truncated <= 90, 'only known giant formulas and RESET loops may truncate, got ' + truncated);
+assert.ok(resetLoopTruncated <= 80, 'RESET-loop truncations should stay bounded, got ' + resetLoopTruncated);
 
 // The merged library must not contain duplicate IDs or display names.
 assert.strictEqual(combinedNames.size, curated.length + formulas.length, 'combined library names should be unique');

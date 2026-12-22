@@ -141,17 +141,18 @@ res = run({ deck: ['BOMB', 'LIGHT_BULLET'] });
 assert.strictEqual(uses(res.deckModel.events[0].snapshot.deck, 'BOMB'), 3);
 assert.strictEqual(uses(phase(res, 'discard-end', 1).snapshot.discard, 'BOMB'), 2);
 
-// 5. Wand Refresh (刷新环): the first refresh reloads the deck; if the cast has
-// remaining draws it keeps drawing (刷新环施法). A second refresh clears the
-// deck/hand and forces the preload to stop.
+// 5. Wand Refresh (刷新环): the first refresh reloads the deck and held-fire
+// casting continues from that refilled deck without a recharge in between.  A
+// second refresh in the same cast clears deck/hand and stops further draws.
 res = run({ deck: ['BURST_2', 'SPITTER', 'RESET'] });
 let resetNodes = spellNodes(res, 'RESET');
-assert.strictEqual(resetNodes.length, 1);
+assert.ok(resetNodes.length > 1, 'held-fire casting continues from the refreshed deck');
 let firstResetEvent = nodeEvent(res, resetNodes[0]);
 assert.deepStrictEqual(ids(firstResetEvent.snapshot.deck), ['BURST_2', 'SPITTER', 'RESET'], 'refresh restores the slot order');
 assert.strictEqual(firstResetEvent.snapshot.hand.length, 0);
 assert.strictEqual(firstResetEvent.snapshot.discard.length, 0);
-assert.strictEqual(res.summary.resetSkippedRecharge, true);
+assert.strictEqual(res.summary.refreshUsed, true);
+assert.strictEqual(res.summary.resetSkippedRecharge, false, 'refresh refills the deck but the round still recharges when it finally empties');
 
 res = run({ deck: ['BURST_3', 'SPITTER', 'RESET'] });
 resetNodes = spellNodes(res, 'RESET');
@@ -163,5 +164,7 @@ assert.deepStrictEqual(ids(secondResetEvent.snapshot.deck), [], 'second refresh 
 assert.strictEqual(secondResetEvent.snapshot.hand.length, 0);
 assert.deepStrictEqual(ids(secondResetEvent.snapshot.discard), ['BURST_3', 'SPITTER', 'RESET']);
 assert.ok(secondResetEvent.snapshot.deck.length === 0, 'second refresh stops further draws');
+assert.strictEqual(res.summary.refreshCount, 2);
+assert.strictEqual(res.summary.refreshUsed, true);
 
 console.log('OK: deck model snapshots cover initial/node/phase states, delayed use settlement, always-cast copies, cast removal, and Wand Refresh reloads.');

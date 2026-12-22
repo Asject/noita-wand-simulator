@@ -31,7 +31,16 @@ for (const b of builds) {
   const res = Sim.simulateRound({ wand, deck: b.deck, alwaysCast: (b.alwaysCast || []).filter(Boolean), seed: b.seed == null ? 1 : b.seed });
   assert.ok(res.ok && res.summary.castCount > 0, 'simulation runs: ' + b.id);
   assert.ok(res.summary.nodeCount > 0, 'tree nodes produced: ' + b.id);
-  assert.ok(!res.summary.truncated, 'candidate library recipes should not truncate: ' + b.id + ' -> ' + res.summary.truncated);
+  // Recipes built around RESET refill the deck every shot.  Held-fire casting
+  // therefore loops without recharging; the simulator stops at its documented
+  // cast/node limits.  Every other library recipe must finish normally.
+  const knownLoop = ['recoil-travel', 'growth-teleport-gamma', 'warp-phase-larpa-deer'].includes(b.id);
+  if (knownLoop) {
+    assert.ok(res.summary.truncated && /上限/.test(res.summary.truncated),
+      'known refresh-loop recipe stops only at a documented limit: ' + b.id + ' -> ' + res.summary.truncated);
+  } else {
+    assert.ok(!res.summary.truncated, 'candidate library recipes should not truncate: ' + b.id + ' -> ' + res.summary.truncated);
+  }
   console.log(b.category.padEnd(3) + ' | ' + b.id.padEnd(24) + ' | ' + b.deck.length + ' slots | ' + res.summary.castCount + ' casts | ' + res.summary.nodeCount + ' nodes');
 }
 assert.ok(categories.has('输出') && categories.has('机动') && categories.has('传送') && categories.has('跃迁'), 'all categories present');
@@ -41,7 +50,9 @@ const recoil = builds.find(b => b.id === 'recoil-travel');
 const recoilRes = Sim.simulateRound({ wand: recoil.wand, deck: recoil.deck, alwaysCast: [], seed: recoil.seed });
 assert.strictEqual(recoilRes.casts[0].noProjectileDelay, true, 'recoil build should be marked as no-projectile cast');
 assert.strictEqual(recoilRes.effective.castDelayFrames, 1, 'no-projectile cast should use only the 1-frame minimum delay');
-assert.strictEqual(recoilRes.summary.resetSkippedRecharge, true, 'recoil build should skip recharge via RESET');
+assert.strictEqual(recoilRes.summary.refreshUsed, true, 'recoil build relies on RESET refilling the deck');
+assert.ok(recoilRes.summary.refreshCount > 1, 'RESET refills the deck each shot, so held fire loops instead of recharging');
+assert.strictEqual(recoilRes.effective.rechargeSkipped, false, 'refresh is not treated as an end-of-round skipped recharge');
 
 // Kantele: temporary +30 blue pays 10 (red table) + 20 (short teleport), net 0.
 const kantele = builds.find(b => b.id === 'kantele-teleport');

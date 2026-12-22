@@ -90,6 +90,14 @@
     deck: [],
     alwaysCast: DEMO.alwaysCast.slice(),
     seed: 1337,
+    simEnv: {
+      enemyCount: 0,
+      projectileCount: 0,
+      hpPct: 100,
+      ifHalfInitial: 0,
+      otherWandsText: "",
+      randomAllUnlocked: true
+    },
     skinIndex: 0,
     wandPresetId: null,
     activeType: "全部",
@@ -166,6 +174,40 @@
   }
   function allSpellCount() { return SPELLS.length; }
   function getSpell(id) { return SPELL_BY_ID[id] || null; }
+
+  // Zeta reads the action ids present in the *other* wands.  This simulator
+  // lets the other wands be described as a flat spell pool (all instances are
+  // equally likely, just as Zeta scans every spell child of every other wand).
+  // Tokens may be ids, Chinese names, or English names.
+  function resolveEnvSpellToken(token) {
+    var raw = String(token == null ? "" : token).trim();
+    if (!raw) return null;
+    if (SPELL_BY_ID[raw]) return SPELL_BY_ID[raw];
+    var upper = raw.toUpperCase();
+    if (SPELL_BY_ID[upper]) return SPELL_BY_ID[upper];
+    var lower = raw.toLowerCase();
+    for (var i = 0; i < SPELLS.length; i++) {
+      var s = SPELLS[i];
+      if (s.name === raw) return s;
+      if (s.nameEn && String(s.nameEn).toLowerCase() === lower) return s;
+    }
+    return null;
+  }
+
+  function parseOtherWandSpells(text) {
+    var raw = String(text == null ? "" : text).replace(/，/g, ",");
+    var tokens = raw.split(/[\n,;]+/);
+    var spells = [];
+    var unknown = [];
+    tokens.forEach(function (token) {
+      var t = token.trim();
+      if (!t) return;
+      var s = resolveEnvSpellToken(t);
+      if (s) spells.push(s.id);
+      else unknown.push(t);
+    });
+    return { spells: spells, unknown: unknown };
+  }
   function deckIds() { return state.deck.map(function (c) { return c.id; }); }
   function alwaysIds() { return state.alwaysCast.filter(Boolean); }
   function initDemoDeck() {
@@ -757,6 +799,94 @@
     if (el.btnDpsDetail) el.btnDpsDetail.addEventListener("click", openDpsModal);
   }
 
+  function syncEnvInputs() {
+    var env = state.simEnv;
+    if (el.envEnemyCount) el.envEnemyCount.value = env.enemyCount;
+    if (el.envProjectileCount) el.envProjectileCount.value = env.projectileCount;
+    if (el.envHpPct) el.envHpPct.value = env.hpPct;
+    if (el.envIfHalf) el.envIfHalf.checked = !!env.ifHalfInitial;
+    if (el.envOtherWands) el.envOtherWands.value = env.otherWandsText || "";
+    if (el.envRandomUnlocked) el.envRandomUnlocked.checked = !!env.randomAllUnlocked;
+    refreshEnvOtherValidation();
+  }
+
+  function refreshEnvOtherValidation() {
+    if (!el.envOtherWands) return;
+    var parsed = parseOtherWandSpells(state.simEnv.otherWandsText);
+    var invalid = parsed.unknown.length > 0;
+    el.envOtherWands.classList.toggle("invalid", invalid);
+    el.envOtherWands.title = invalid
+      ? "未识别：" + parsed.unknown.join("、")
+      : "已识别 " + parsed.spells.length + " 个法术实例";
+  }
+
+  function bindEnvNumber(input, key, min, max) {
+    if (!input) return;
+    input.addEventListener("input", function () {
+      var raw = input.value.trim();
+      if (raw === "" || raw === "-") return;
+      var v = Number(raw);
+      if (!isFinite(v)) return;
+      v = Math.round(v);
+      if (min != null && v < min) v = min;
+      if (max != null && v > max) v = max;
+      if (state.simEnv[key] !== v) {
+        state.simEnv[key] = v;
+        scheduleUpdate();
+      }
+    });
+    input.addEventListener("blur", function () {
+      var v = Number(input.value);
+      if (!isFinite(v)) v = state.simEnv[key];
+      v = Math.round(v);
+      if (min != null) v = Math.max(min, v);
+      if (max != null) v = Math.min(max, v);
+      state.simEnv[key] = v;
+      input.value = v;
+      scheduleUpdate();
+    });
+  }
+
+  function bindEnvControls() {
+    bindEnvNumber(el.envEnemyCount, "enemyCount", 0, 999999);
+    bindEnvNumber(el.envProjectileCount, "projectileCount", 0, 999999);
+    bindEnvNumber(el.envHpPct, "hpPct", 0, 200);
+    if (el.envIfHalf) {
+      el.envIfHalf.addEventListener("change", function () {
+        state.simEnv.ifHalfInitial = el.envIfHalf.checked ? 1 : 0;
+        scheduleUpdate();
+      });
+    }
+    if (el.envRandomUnlocked) {
+      el.envRandomUnlocked.addEventListener("change", function () {
+        state.simEnv.randomAllUnlocked = el.envRandomUnlocked.checked;
+        scheduleUpdate();
+      });
+    }
+    if (el.envOtherWands) {
+      el.envOtherWands.addEventListener("input", function () {
+        state.simEnv.otherWandsText = el.envOtherWands.value;
+        refreshEnvOtherValidation();
+        scheduleUpdate();
+      });
+    }
+    if (el.envReset) {
+      el.envReset.addEventListener("click", function () {
+        state.simEnv = {
+          enemyCount: 0,
+          projectileCount: 0,
+          hpPct: 100,
+          ifHalfInitial: 0,
+          otherWandsText: "",
+          randomAllUnlocked: true
+        };
+        syncEnvInputs();
+        scheduleUpdate();
+        showToast("已恢复模拟环境默认值");
+      });
+    }
+  }
+
   function bindNumber(input, key, opts) {
     input.addEventListener("input", function () {
       var raw = input.value.trim();
@@ -1118,6 +1248,8 @@
   // ---------------- simulation / result panel ----------------
   function refreshSimulation() {
     var result;
+    var env = state.simEnv || {};
+    var otherPool = parseOtherWandSpells(env.otherWandsText);
     try {
       result = Sim.simulateRound({
         wand: {
@@ -1133,7 +1265,15 @@
         deck: deckIds(),
         alwaysCast: alwaysIds(),
         useOverrides: state.useOverrides,
-        seed: state.seed
+        seed: state.seed,
+        conditions: {
+          enemyCount: env.enemyCount,
+          projectileCount: env.projectileCount,
+          hpPct: env.hpPct,
+          ifHalfInitial: env.ifHalfInitial
+        },
+        otherWands: otherPool.spells.length ? [{ spells: otherPool.spells }] : [],
+        unlockedFlags: env.randomAllUnlocked ? null : {}
       });
     } catch (err) {
       console.error(err);
@@ -1214,7 +1354,7 @@
     }
     if (el.resRechargeSub) {
       if (!hasCasts) el.resRechargeSub.textContent = "本轮合计 · 未施法";
-      else if (eff.rechargeSkipped) el.resRechargeSub.textContent = "刷新环：跳过充能 · 重装牌库";
+      else if (sum.refreshUsed) el.resRechargeSub.textContent = "本轮合计 · 含 " + sum.refreshCount + " 次刷新重装，最终仍按牌库耗尽/回绕充能";
       else el.resRechargeSub.textContent = "本轮合计 · 实际最短 1 帧";
     }
 
@@ -1250,8 +1390,8 @@
         alertText = "模拟已截断：" + sum.truncated + "。统计与树只反映截断前的结果。";
       } else if (!sum.roundComplete) {
         alertText = "这一轮未能完整结束（可能无法抽取法术）。统计为当前模拟进度。";
-      } else if (eff.rechargeSkipped) {
-        alertText = "检测到魔杖刷新：牌库已按刷新规则重装；本模拟器在该次施法后结束本轮，未继续模拟后续充能与下一轮施法。";
+      } else if (sum.refreshUsed) {
+        alertText = "检测到魔杖刷新：刷新会按槽位/洗牌规则重装牌库，连续施法会从新牌库继续；直到后续某次牌库耗尽或回绕，本轮才进入充能。";
         alertClass = "info";
       } else if (sum.wrapped) {
         alertText = "本轮发生回绕：回绕后本次施法结束，法杖进入充能。";
@@ -1394,7 +1534,8 @@
       badgesLeft.push('<span class="node-badge badge-skip">跳过</span>');
     } else if (node.kind === "spell" && cls) {
       if (node.isAlways) badgesLeft.push('<span class="node-badge badge-always">始终</span>');
-      if (cls.triggerKind) badgesLeft.push('<span class="node-badge badge-trigger">' + esc(TRIGGER_LABEL[cls.triggerKind] || "触发") + '</span>');
+      if (node.isCarrier) badgesLeft.push('<span class="node-badge badge-trigger">载体</span>');
+      if (cls.triggerKind && !node.isCarrier) badgesLeft.push('<span class="node-badge badge-trigger">' + esc(TRIGGER_LABEL[cls.triggerKind] || "触发") + '</span>');
       if (cls.addTrigger) badgesLeft.push('<span class="node-badge badge-trigger">追加</span>');
       if (cls.divide) badgesLeft.push('<span class="node-badge badge-copy">÷' + cls.divide + '</span>');
       if (cls.isReset) badgesLeft.push('<span class="node-badge badge-simple">刷新</span>');
@@ -1405,7 +1546,7 @@
         badgesLeft.push('<span class="node-badge badge-multi">×' + cls.effectiveDraw + '</span>');
       }
       if (cls.isCondition) badgesLeft.push('<span class="node-badge badge-cond">条件</span>');
-      if (node.isCopy) badgesRight.push('<span class="node-badge badge-copy">复制</span>');
+      if (node.isCopy && !node.isCarrier) badgesRight.push('<span class="node-badge badge-copy">复制</span>');
       if (node.isRandom || node.isRandomExternal) badgesRight.push('<span class="node-badge badge-random">随机</span>');
       if (node.isSimplified) badgesRight.push('<span class="node-badge badge-simple">≈</span>');
     }
@@ -1554,7 +1695,7 @@
     }
 
     var tag = "种子 " + result.seed + " · " + (state.wand.shuffle ? "乱序" : "非乱序") + " · 满蓝起手";
-    if (result.summary.resetSkippedRecharge) tag += " · 刷新环";
+    if (result.summary.refreshUsed) tag += " · 刷新环 ×" + result.summary.refreshCount;
     else if (result.summary.wrapped) tag += " · 回绕";
     if (result.summary.truncated) tag += " · 已截断";
     el.flowRoundTag.textContent = tag;
@@ -1725,7 +1866,7 @@
         '<div class="tt-line"><span>该块散射</span><b>' + esc(fmtDeg(node.spread)) + '</b></div>' +
         '<div class="tt-line"><span>预载结束法力</span><b>' + esc(fmtNum(node.manaAfter, 1)) + '</b></div>' +
         (node.noProjectileDelay ? '<div class="tt-note">本次施法没有生成投射物：按规则不应用施放延迟，只应用充能时间。</div>' : '') +
-        (node.resetSeen ? '<div class="tt-note">该块含刷新环：牌库已重装；本轮在该次施法后结束（后续充能与下一轮施法未继续模拟）。</div>' : '') +
+        (node.resetSeen ? '<div class="tt-note">该块含刷新环：牌库已重装；连续施法会从新牌库继续，直到牌库耗尽或回绕才开始充能。</div>' : '') +
         (node.wrapped ? '<div class="tt-note">该块发生回绕：本轮结束后进入充能。</div>' : '');
     }
     if (node.kind === "skip") {
@@ -1742,8 +1883,16 @@
     lines += '<div class="tt-line"><span>施放延迟</span><b>' + esc(spellDelayText(spell.castDelay)) + '</b></div>';
     lines += '<div class="tt-line"><span>充能延迟</span><b>' + esc(spellDelayText(spell.rechargeDelay)) + '</b></div>';
     lines += '<div class="tt-line"><span>使用次数</span><b>' + esc(useCountText(spell)) + '</b></div>';
+    if (node.recursionLevel != null) {
+      lines += '<div class="tt-line"><span>递归等级</span><b>' + esc(String(node.recursionLevel)) + '</b></div>';
+    }
     var extra = "";
-    if (node.isCopy) extra += '<div class="tt-note">复制体：不消耗蓝耗、使用次数与施法时序（简化）。</div>';
+    if (node.randomAttempts) {
+      extra += '<div class="tt-note">随机动作选择：' + node.randomAttempts + ' 次尝试' +
+        (node.randomFallback ? '（达到 101 次上限后按源码兜底调用最后一次结果）' : '') + '。</div>';
+    }
+    if (node.isCarrier) extra += '<div class="tt-note">追加触发载体：只生成目标的基础投射体；目标自身的 action、时序和自带触发不会执行。</div>';
+    else if (node.isCopy) extra += '<div class="tt-note">复制体：不消耗蓝耗与使用次数；目标的 action 效果、抽取与时序会执行（Mu/Phi/Sigma 等按源码恢复时序与法力）。</div>';
     if (node.isAlways) extra += '<div class="tt-note">始终施放：每次施法前预载；正蓝耗不扣。</div>';
     if (node.note) extra += '<div class="tt-note">' + esc(node.note) + '</div>';
     var desc = (spell.description || "").split("\n")[0];
@@ -1866,7 +2015,7 @@
         if (node.cls && node.cls.isReset && !node.isCopy) {
           kindLabel = "魔杖刷新节点";
           tag = "刷新";
-          sub = "该节点执行后的牌区状态：手牌与牌库按刷新规则重装；仍有剩余抽取时会继续从新牌库抽取。";
+          sub = "该节点执行后的牌区状态：手牌与牌库按刷新规则重装；仍有剩余抽取时会继续从新牌库抽取，后续施法也会继续使用新牌库，直到牌库耗尽/回绕才充能。";
         }
       }
       var searchText = label + " " + kindLabel + " " + (node.spellId || "") + " " +
@@ -2487,25 +2636,25 @@
     state.modalSource = null;
     el.modalHead.innerHTML =
       '<div class="modal-icon" style="--type-color:#f0c75e"><img src="assets/wands/wand1.png" alt=""></div>' +
-      '<div class="modal-title"><h3 id="modal-title">模拟规则与简化说明</h3>' +
+      '<div class="modal-title"><h3 id="modal-title">模拟规则与模拟口径</h3>' +
       '<div class="modal-sub">Noita Wand Preload Lab · 一轮施法 · 基于中文 Noita Wiki</div></div>';
     el.modalBody.innerHTML =
       '<div class="rules">' +
       '<h4>1. 这里的“一轮施法”</h4>' +
-      '<p>从当前牌库开始（乱序杖会先用种子洗牌），依次施放。每次施法按预载规则抽取；牌库空而仍需抽牌且弃牌堆有牌时会回绕，本轮随后进入充能。第一次魔杖刷新会按槽位顺序重装牌库，本次施法若还有剩余抽取会继续从新牌库抽（刷新环施法）；同一次施法第二次刷新会强制结束预载。本模拟器在含刷新环的这次施法后结束本轮（不继续模拟后续充能后的下一轮施法），并跳过本轮充能统计。施法块之间会按施放延迟等待并恢复法力；最后一块的施放延迟与整轮充能同时倒计时。模拟默认从<b>满蓝</b>开始。</p>' +
+      '<p>从当前牌库开始（乱序杖会先用种子洗牌），按“按住施法”的连续射击过程模拟：每次施法按预载规则抽取，牌库空而仍需抽牌且弃牌堆有牌时会回绕，本轮随后进入充能。第一次魔杖刷新会把牌区按槽位顺序（乱序杖按洗牌规则）重装回牌库，本次施法若还有剩余抽取会继续从新牌库抽；刷新后后续施法也会继续使用新牌库，直到某次牌库耗尽或回绕，本轮才进入充能。同一次施法第二次刷新会清空牌库/手牌并让后续抽牌失败。刷新每次还会把当前充能时间 −25 帧。施法块之间会按施放延迟等待并恢复法力；最后一块的施放延迟与整轮充能同时倒计时。模拟默认从<b>满蓝</b>开始；无限刷新循环会在达到施法或节点上限时截断。</p>' +
       '<h4>2. 图怎么读</h4>' +
       '<ul>' +
       '<li><span class="k">根节点</span>是法杖；金色圆点节点是<b>施法块</b>（每次点击施放一次）。</li>' +
       '<li><span class="k">法术节点</span>的边框颜色代表类型：蓝=投射物，青=静态投射物，橙=投射修正，粉=多重释放，棕=材料，紫=其他，淡蓝=实用，绿=被动。</li>' +
       '<li><span class="k">连线颜色</span>：金=施法/始终施放，蓝=普通抽取，绿=多重施放，红=触发/定时/失效载荷，橙=储存载荷（空心蛋），紫=复制/分裂。</li>' +
       '<li>边上的数字是<b>该父节点下的抽取顺序</b>；“始终”“复制”“随机”“目标”等是特殊关系。</li>' +
-      '<li>≈ 表示该节点包含本模拟器的可解释简化；悬停或点击可看详情。</li>' +
+      '<li>高级法术节点不再用 ≈ 标记；若结果被施法/节点/深度上限截断，会在结果面板和牌库模型中明确提示。</li>' +
       '<li>右下工具栏的「牌库模型」按钮会打开逐节点牌区快照界面，详见第 11 条。</li>' +
       '</ul>' +
       '<h4>3. 数值口径</h4>' +
       '<ul>' +
       '<li><span class="k">施放延迟（首块）</span> = 法杖基础施放延迟 + 根施法块内直接法术的施放延迟修正；触发载荷块不参与施放延迟。</li>' +
-      '<li><span class="k">充能时间（本轮合计）</span> = 法杖基础充能时间 + 本轮所有实际执行法术的充能修正；触发载荷、始终施放也会累计。刷新环会按刷新规则重装牌库；本模拟器在含刷新环的施法结束后跳过本轮充能。</li>' +
+      '<li><span class="k">充能时间（本轮合计）</span> = 法杖基础充能时间 + 本轮所有实际执行法术的充能修正（触发载荷、始终施放也累计；刷新环每次 −25 帧）；刷新环只重装牌库并让连续施法继续，本轮的最终充能发生在牌库耗尽或回绕时。</li>' +
       '<li><span class="k">散射</span> = 法杖基础散射 + 对应施法块内法术的散射修正；不包含投射物自身的散布角。</li>' +
       '<li>实际施放间隔最低按 1 帧（1/60 秒）计算；链锯的“把施放延迟设为 0”按顺序生效。</li>' +
       '<li>若一次施法没有生成任何投射物/静态投射物/材料，则该次施法不应用施放延迟，只应用充能时间。本模拟器按施法块中出现的法术类型判断，可能有少量近似。</li>' +
@@ -2513,13 +2662,13 @@
       '<li><span class="k">使用次数结算</span>：抽到时不立即扣次数，而是在本次施法的正常弃牌阶段结算。实用/其他类别总会尝试扣 1 次；其他类别只有在本次手牌中出现过投射物、静态投射物或材料法术时才会扣。始终施放副本直接抹消、不扣次数、不进入弃牌堆；刚耗尽次数（变为 0）的手牌也直接抹消，不进入弃牌堆。刷新环会绕过这套正常弃牌结算。</li>' +
       '<li><span class="k">使用次数修改</span>：右键任意法术打开详情，在“使用次数调整”里可将有限次数法术的起始剩余次数设为 0–上限；若该法术可被无限法术天赋影响，还可设为 ∞。修改按法术 ID 作用于当前法杖里的所有同名法术（填充槽与始终施放），不是只改当前这一张牌；0 次会按无效抽取跳过，∞ 表示模拟无限法术天赋生效且不消耗次数。加载法杖库/示例或清空法杖会恢复默认次数，撤销载入会恢复载入前的次数设置。</li>' +
       '</ul>' +
-      '<h4>4. 已实现 / 部分实现</h4>' +
+      '<h4>4. 高级法术与实现口径</h4>' +
       '<ul>' +
-      '<li><b>已实现：</b>牌库/手牌/弃牌堆、预载抽取、回绕、始终施放（副本进入手牌）、弃牌阶段次数结算、0 次牌无效抽取/耗尽手牌抹消、多重施放、修正、触发/定时/失效触发、延迟施放、储存空心蛋、链锯设延迟、法力与次数、施法延迟/充能/散射统计、乱序洗牌种子、节点/阶段牌区快照（牌库模型）、第一次刷新环重装牌库与刷新环施法。</li>' +
-      '<li><b>部分实现（≈）：</b>阿尔法/伽马/陶/缪/斐/西格玛/欧米伽、法术复制、随机复制、随机法术/投射物/静态投射物、泽塔、追加触发/定时/失效触发、一分为多、穷尽施法、刷新环（后续轮次）。</li>' +
-      '<li>对于复制体，本模拟器通常不扣蓝、不扣使用次数、不累加时序；批量复制（缪/斐/西格玛/欧米伽等）不再展开复制体自身的后续抽取，以免树无限膨胀。</li>' +
-      '<li>追加触发按“目标 + 1 抽载荷”近似展开；一分为多按“目标 + N-1 个复制体”近似。刷新环会模拟第一次刷新后的牌库重装、剩余抽取继续、第二次刷新强制结束预载与重装后的槽位排序；但本模拟器在含刷新环的这次施法后结束本轮，不继续模拟后续充能后的下一轮施法，始终施放副本在刷新后的精确穿插位置也仍是近似。</li>' +
-      '<li>条件法术（IF_*）默认按“可执行”处理，不根据血量/敌人/投射物数量求值。</li>' +
+      '<li><b>已按游戏动作源码实现：</b>阿尔法/伽马/陶/缪/斐/西格玛/欧米伽/泽塔、法术复制、复制随机法术（含三次与三个随机）、随机法术/投射物/修正/静态投射物、追加触发/定时/失效触发、一分为多、穷尽施法、条件法术、刷新环，以及 25 个原生触发载荷（含远程施放、传送施放等实用类触发）与混沌魔法。</li>' +
+      '<li><b>复制的调用口径：</b>目标是通过 action(rec) 直接执行，不进入手牌、不扣目标蓝耗、不直接扣目标使用次数；目标 action 自己的抽牌、触发载荷、牌区位移、时序与散射修改会真实发生。递归等级按 check_recursion（极限 2）；Mu/Phi/Sigma 保存并恢复施法延迟、充能与法力，Mu/Sigma 在有目标时会清除父级禁抽，Zeta 始终执行自身的一抽。Omega 在弃牌堆/牌库只跳过 RESET，在手牌跳过所有递归法术；复制随机法术只从牌库+弃牌堆选择，并在选中后直接扣除有限使用次数。</li>' +
+      '<li><b>触发器与分裂：</b>追加触发会先调用扫到的修正，再按“目标 + 后续载荷”规则处理；目标有效时按目标 related_projectiles 的数量逐个生成触发投影体并各抽 1 张载荷，无载荷时则禁抽调用目标自身；两条分支都会扣除目标 1 次使用。一分为多按 D10/D3/D4/D2 的迭代极限与顶层时序回滚、顶层弃牌实现。穷尽施法只按它执行瞬间的牌库张数追加抽取。条件法术按 IF_ELSE/IF_END 扫描规则直接丢弃后续牌，再抽 1 张；周围敌人/投射物/生命比例和 IF_HALF 初值在“模拟环境”中设置。</li>' +
+      '<li><b>刷新与随机：</b>刷新环重装牌库，连续施法会从新牌库继续；最终充能仍发生在牌库耗尽或回绕时，模拟器不再把刷新当作“跳过充能”。无限刷新循环会在施法/节点上限处截断。随机类法术按游戏源码做 1 次初选 + 最多 100 次重选，并在 101 次仍不可用时兜底调用最后一次选中的动作；随机数是模拟器种子流，不保证与游戏内按帧/牌区重新播种的具体选中序列一致。</li>' +
+      '<li><b>仍由近似/战斗模型处理：</b>投射物实体行为（伤害、暴击、爆炸、材料、穿透、命中效果、状态、飞行时间、敌人/地形等）不在这棵预载树内精确模拟；部分动作内的附加副作用（如弹药形状类逐次扣蓝、除“法力转伤害”外的法力/生命变更、一分为多每次调用对伤害/爆炸半径/阵型度数的战场副作用、ALL_SPELLS 的全法术加载实体、NUKE_GIGA 与混沌魔法的爆炸实体）仍按数据或 DPS 近似。高级法术的调用、抽取、递归、禁抽、时序、使用次数与牌区变化按上述源码口径处理。</li>' +
       '</ul>' +
       '<h4>5. 未模拟</h4>' +
       '<ul>' +
@@ -2532,9 +2681,9 @@
       '<li>随机/洗牌使用确定性种子（右侧“洗牌种子”），同种子结果可复现。</li>' +
       '</ul>' +
       '<h4>7. 法杖库</h4>' +
-      '<p>顶栏「法杖库」打开的是一个独立注释界面，当前共 <b>' + WAND_BUILDS.length + '</b> 套：<b>' + WAND_CURATED.length + '</b> 套带精讲注释的成熟配方，以及 <b>' + WAND_FORMULAS.length + '</b> 条从中文 Wiki 页面 Wand / Wand2 模板自动整理的公式，覆盖输出、高伤、机动、传送、跃迁、机制与终局。左侧可按分类和「Wiki 来源」筛选，搜索支持页面名、法术名与关键词。点击条目会把配方与法杖数值<b>自动装填</b>到主界面，右侧显示来源、配方与 Wiki 说明；可关闭后查看装填结果，也可用「撤销载入」逐步恢复。自动整理条目附页面模板说明摘要；复杂公式可能被引擎近似或截断。装填会把所有法术的次数恢复默认，并在发生覆盖时提示；撤销载入会连同次数设置一起恢复。多数演示杖沿用 Wiki 的 5000 蓝 / 2500 回蓝数值，真实法杖请按自己的数值编辑。</p>' +
+      '<p>顶栏「法杖库」打开的是一个独立注释界面，当前共 <b>' + WAND_BUILDS.length + '</b> 套：<b>' + WAND_CURATED.length + '</b> 套带精讲注释的成熟配方，以及 <b>' + WAND_FORMULAS.length + '</b> 条从中文 Wiki 页面 Wand / Wand2 模板自动整理的公式，覆盖输出、高伤、机动、传送、跃迁、机制与终局。左侧可按分类和「Wiki 来源」筛选，搜索支持页面名、法术名与关键词。点击条目会把配方与法杖数值<b>自动装填</b>到主界面，右侧显示来源、配方与 Wiki 说明；可关闭后查看装填结果，也可用「撤销载入」逐步恢复。自动整理条目附页面模板说明摘要；复杂公式可能触及施法/节点上限而被截断。装填会把所有法术的次数恢复默认，并在发生覆盖时提示；撤销载入会连同次数设置一起恢复。多数演示杖沿用 Wiki 的 5000 蓝 / 2500 回蓝数值，真实法杖请按自己的数值编辑。</p>' +
       '<h4>8. 数据与来源</h4>' +
-      '<p>法术名称、描述、蓝耗、抽取数、施放延迟、充能延迟、图标等来自中文 Noita Wiki 的 <code>Module:DataQuery/Spells</code> 与汉化数据模块，快照日期 2026-12-21。特殊法杖预设的名称、数值和贴图来自中文 Wiki《法杖》《法杖生成》页面；随机等级型使用代表性示例值。法杖库的精讲配方与自动整理的 Wiki 公式来自本地 Wiki 页面快照，覆盖 40 余个攻略、法术、机制与结局页面；自动整理会过滤数值范围、施放数“任意”、空牌库和与精讲重复的模板，合并重复公式的来源。Wiki 内容遵循 CC BY-NC-SA 3.0；本项目仅用于个人学习与离线查阅。</p>' +
+      '<p>法术名称、描述、蓝耗、抽取数、施放延迟、充能延迟、图标等来自中文 Noita Wiki 的 <code>Module:DataQuery/Spells</code> 与汉化数据模块，快照日期 2026-12-21。高级法术的调用、递归、禁抽、触发载荷、追加触发、一分为多、条件与刷新口径直接依据本机 Noita 的 <code>data.wak</code> 解包脚本（<code>gun.lua</code> / <code>gun_actions.lua</code>）核对，而非仅依赖 Wiki 摘要；随机数序列仍由本模拟器的确定性种子驱动。特殊法杖预设的名称、数值和贴图来自中文 Wiki《法杖》《法杖生成》页面；随机等级型使用代表性示例值。法杖库的精讲配方与自动整理的 Wiki 公式来自本地 Wiki 页面快照，覆盖 40 余个攻略、法术、机制与结局页面；自动整理会过滤数值范围、施放数“任意”、空牌库和与精讲重复的模板，合并重复公式的来源。Wiki 内容遵循 CC BY-NC-SA 3.0；本项目仅用于个人学习与离线查阅。</p>' +
       '<h4>9. 多选、复制粘贴与删除</h4>' +
       '<ul>' +
       '<li>单击法术库或填充槽里的法术可选中一张；按住 Ctrl（Mac 为 ⌘）点击可加入或移除多选。点击其他法术只选中它，点击空白处、切换搜索/分类或按 Esc 取消选择。</li>' +
@@ -2551,7 +2700,7 @@
       '<li>只统计当前模拟树中实际执行的投射物、静态投射物和有伤害的实用法术；投射修正与一分为多的伤害按同一施法块内的每颗投射物累加，始终施放也计入，复制体和随机法术按模拟树中的实际展开计入。储存载荷（如召唤空心蛋）不是自动触发的，不计入即时 DPS。</li>' +
       '<li>暴击按期望值计算：总暴击率≤100% 时为 1+4×暴击率，>100% 时为 5×暴击率（100% 暴击为 5 倍）。总暴击率来自该投射物自身的暴击率、同施法块内的暴击率修正，以及同块内有对应材料/轨迹时的状态暴击（潮湿/油污/染血/燃烧）。</li>' +
       '<li>不计算目标抗性、暴击抗性、爆炸范围与衰减、穿透/反弹/多段命中、持续每帧伤害、角色染血、天赋、额外修正和目标已有状态；默认单目标、全部投射物命中。穿透、链锯、光束等多段法术按数据中的单次伤害估算。</li>' +
-      '<li>模拟每轮从满蓝开始；DPS 不判断连续多轮时蓝量或使用次数是否可持续，也不判断储存载荷被主动触发后的输出。模拟树被截断或包含简化展开时，DPS 只能作为估算。</li>' +
+      '<li>模拟每轮从满蓝开始；DPS 不判断连续多轮时蓝量或使用次数是否可持续，也不判断储存载荷被主动触发后的输出。模拟树被截断时，DPS 只能作为估算。</li>' +
       '</ul>' +
       '<h4>11. 牌库模型</h4>' +
       '<ul>' +
@@ -3377,6 +3526,13 @@
       resSpellsBase: $("res-spells-base"),
       resShuffleBase: $("res-shuffle-base"),
       resCapacitySub: $("res-capacity-sub"),
+      envEnemyCount: $("env-enemy-count"),
+      envProjectileCount: $("env-projectile-count"),
+      envHpPct: $("env-hp-pct"),
+      envIfHalf: $("env-if-half"),
+      envOtherWands: $("env-other-wands"),
+      envRandomUnlocked: $("env-random-unlocked"),
+      envReset: $("env-reset"),
       resultAlert: $("result-alert"),
       sumCasts: $("sum-casts"),
       sumTime: $("sum-time"),
@@ -3439,6 +3595,8 @@
     renderDeckAndAlways();
     bindBaseInputs();
     bindDpsPanel();
+    bindEnvControls();
+    syncEnvInputs();
     bindTopbar();
     bindLibrary();
     bindDeckEvents();

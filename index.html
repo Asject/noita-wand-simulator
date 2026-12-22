@@ -239,6 +239,29 @@
               <span class="summary-label">树节点</span>
             </div>
           </div>
+          <details class="env-box" id="env-box">
+            <summary>模拟环境 <span class="env-summary-note">条件法术 / Zeta 其他法杖 / 随机解锁</span></summary>
+            <div class="env-grid">
+              <label class="env-field">周围敌人（IF_ENEMY；&lt;15 时跳过）
+                <input id="env-enemy-count" type="number" min="0" step="1" value="0">
+              </label>
+              <label class="env-field">周围投射物（IF_PROJECTILE；&lt;20 时跳过）
+                <input id="env-projectile-count" type="number" min="0" step="1" value="0">
+              </label>
+              <label class="env-field">生命比例 %（IF_HP；&gt;25% 时跳过）
+                <input id="env-hp-pct" type="number" min="0" max="200" step="1" value="100">
+              </label>
+              <label class="env-check"><input id="env-if-half" type="checkbox"> IF_HALF 初始状态为 1（首次执行时跳过）</label>
+              <label class="env-field env-wide">Zeta 其他法杖法术池
+                <textarea id="env-other-wands" rows="2" spellcheck="false" placeholder="每行或逗号分隔，可写 ID 或中文名；空格保留在名称内。重复写同一法术表示多张实例。"></textarea>
+              </label>
+              <label class="env-check env-wide"><input id="env-random-unlocked" type="checkbox" checked> 随机施法假定所有带解锁条件的动作已解锁</label>
+              <div class="env-actions"><button type="button" class="btn tiny ghost" id="env-reset">恢复默认</button></div>
+            </div>
+            <div class="env-hint">
+              条件法术在动作执行时读取这些数值；IF_ENEMY/IF_PROJECTILE 分别按 &lt;15、&lt;20 跳过，IF_HP 按 &gt;25% 跳过，IF_HALF 在本次模拟中每次执行都会翻转。Zeta 从其他法杖的法术实例中均匀随机（这里的池子用于模拟其他法杖，也包含可选的始终施放）。随机类法术按游戏 101 次选择与兜底规则运行；随机数使用当前种子，实际游戏按帧/牌区重新播种，因此具体选中的法术序列不等同于游戏内同一帧。
+            </div>
+          </details>
           <div class="result-footnote">
             施放延迟取本轮首块；充能时间为整轮累计；散射取首块。法力上限/回蓝不随法术改变。填充后数值按本模拟器的预载与法力时序计算，详见「模拟规则」。
           </div>
