@@ -102,7 +102,7 @@
     drag: null,
     modalSpellId: null,
     modalSource: null,
-    deckModal: { items: [], selected: 0, open: false, query: "", always: [] },
+    deckModal: { items: [], selected: 0, open: false, query: "", always: [], nidToIndex: {}, treeView: null },
     flowBounds: null,
     nodeByNid: {},
     hoverNid: null,
@@ -1959,11 +1959,13 @@
   }
 
   function renderDeckModalMain() {
-    var host = document.getElementById("dm-main");
-    if (!host) return;
+    var selectedHost = document.getElementById("dm-selected");
+    var detailsHost = document.getElementById("dm-details");
+    if (!selectedHost || !detailsHost) return;
     var item = state.deckModal.items[state.deckModal.selected];
     if (!item) {
-      host.innerHTML = '<div class="dm-empty">当前没有可用的牌区快照</div>';
+      selectedHost.innerHTML = "";
+      detailsHost.innerHTML = '<div class="dm-empty">当前没有可用的牌区快照</div>';
       return;
     }
     var snap = item.event.snapshot || { deck: [], hand: [], discard: [] };
@@ -1977,12 +1979,11 @@
     var noteHtml = item.note
       ? '<div class="dm-selected-sub dm-note">模拟说明：' + esc(item.note) + '</div>'
       : "";
-    host.innerHTML =
-      '<div class="dm-selected">' +
-        '<div class="dm-selected-kicker">' + esc(item.kindLabel) + '</div>' +
-        '<div class="dm-selected-title">' + esc(item.label) + badges.join("") + '</div>' +
-        '<div class="dm-selected-sub">' + esc(item.sub) + '</div>' + noteHtml +
-      '</div>' +
+    selectedHost.innerHTML =
+      '<div class="dm-selected-kicker">' + esc(item.kindLabel) + '</div>' +
+      '<div class="dm-selected-title">' + esc(item.label) + badges.join("") + '</div>' +
+      '<div class="dm-selected-sub">' + esc(item.sub) + '</div>' + noteHtml;
+    detailsHost.innerHTML =
       '<div class="dm-always">' +
         '<div class="dm-always-head"><strong>始终施放来源</strong><span>不占牌库 · 每轮复制入手牌，弃牌时销毁</span></div>' +
         '<div class="dm-always-list">' + alwaysHtml + '</div>' +
@@ -1995,7 +1996,174 @@
       '<div class="dm-foot"><b>节点</b>：刚进入预载树时（子节点尚未展开）。<b>阶段</b>：该次施法预载完成（弃牌前）和常规弃牌结算后。始终施放不占牌库；使用次数在弃牌阶段结算，耗尽次数的手牌会从牌区中抹去。</div>';
   }
 
-  function selectDeckModalEvent(idx) {
+  // ---------------- deck model embedded preload tree ----------------
+  function dmTreeState() {
+    return state.deckModal && state.deckModal.treeView;
+  }
+
+  function dmTreeApplyView() {
+    var t = dmTreeState();
+    if (!t || !t.world) return;
+    t.world.style.transform = "translate(" + t.x + "px," + t.y + "px) scale(" + t.scale + ")";
+  }
+
+  function dmTreeFit() {
+    var t = dmTreeState();
+    if (!t || !t.viewport || !t.bounds) return;
+    var vw = t.viewport.clientWidth;
+    var vh = t.viewport.clientHeight;
+    if (vw < 20 || vh < 20) return;
+    var padX = 20;
+    var padY = 12;
+    var scale = Math.min((vw - padX * 2) / t.bounds.w, (vh - padY * 2) / t.bounds.h, 1);
+    if (!isFinite(scale) || scale <= 0) scale = 1;
+    t.scale = clamp(scale, 0.06, 1);
+    t.x = (vw - t.bounds.w * t.scale) / 2;
+    t.y = (vh - t.bounds.h * t.scale) / 2;
+    dmTreeApplyView();
+  }
+
+  function dmTreeZoomAt(factor, clientX, clientY) {
+    var t = dmTreeState();
+    if (!t || !t.viewport) return;
+    var rect = t.viewport.getBoundingClientRect();
+    var mx = (clientX == null) ? t.viewport.clientWidth / 2 : clientX - rect.left;
+    var my = (clientY == null) ? t.viewport.clientHeight / 2 : clientY - rect.top;
+    var old = t.scale;
+    var next = clamp(old * factor, 0.06, 2.6);
+    if (next === old) return;
+    t.x = mx - (mx - t.x) * (next / old);
+    t.y = my - (my - t.y) * (next / old);
+    t.scale = next;
+    dmTreeApplyView();
+  }
+
+  function dmTreeRevealNode(node) {
+    var t = dmTreeState();
+    if (!t || !t.viewport || !t.bounds || !node) return;
+    if (typeof node._x !== "number" || typeof node._y !== "number") return;
+    var nw = typeof node._w === "number" ? node._w : 0;
+    var nh = typeof node._h === "number" ? node._h : 0;
+    var vw = t.viewport.clientWidth;
+    var vh = t.viewport.clientHeight;
+    var margin = 12;
+    var left = t.x + node._x * t.scale;
+    var top = t.y + node._y * t.scale;
+    var right = left + nw * t.scale;
+    var bottom = top + nh * t.scale;
+    if (left < margin || top < margin || right > vw - margin || bottom > vh - margin) {
+      t.x = vw / 2 - (node._x + nw / 2) * t.scale;
+      t.y = vh / 2 - (node._y + nh / 2) * t.scale;
+      dmTreeApplyView();
+    }
+  }
+
+  function dmTreeFocusSelected(minScale) {
+    var t = dmTreeState();
+    if (!t || !t.bounds || !t.viewport) return;
+    var item = state.deckModal.items[state.deckModal.selected];
+    if (!item || !item.node || typeof item.node._x !== "number") {
+      if (minScale == null) showToast("当前选择是阶段快照，不对应树节点");
+      return;
+    }
+    var node = item.node;
+    var nw = typeof node._w === "number" ? node._w : 0;
+    var nh = typeof node._h === "number" ? node._h : 0;
+    var target = Math.max(t.scale, minScale == null ? 0.55 : minScale);
+    t.scale = clamp(target, 0.06, 2.6);
+    t.x = t.viewport.clientWidth / 2 - (node._x + nw / 2) * t.scale;
+    t.y = t.viewport.clientHeight / 2 - (node._y + nh / 2) * t.scale;
+    dmTreeApplyView();
+  }
+
+  function dmTreeHighlightSelected() {
+    var viewport = document.getElementById("dm-tree-viewport");
+    if (!viewport) return;
+    var item = state.deckModal.items[state.deckModal.selected];
+    var nid = item && item.node ? String(item.node.nid) : null;
+    var nodes = viewport.querySelectorAll(".tree-node");
+    for (var i = 0; i < nodes.length; i++) {
+      nodes[i].classList.toggle("dm-tree-selected", !!nid && nodes[i].dataset.nid === nid);
+    }
+    if (nid && item.node) dmTreeRevealNode(item.node);
+  }
+
+  function bindDeckTreeViewport(viewport) {
+    var dragging = false;
+    var panStart = null;
+    viewport.addEventListener("wheel", function (e) {
+      var t = dmTreeState();
+      if (!t || !t.bounds) return;
+      e.preventDefault();
+      dmTreeZoomAt(Math.pow(1.0015, -e.deltaY), e.clientX, e.clientY);
+    }, { passive: false });
+    viewport.addEventListener("pointerdown", function (e) {
+      var t = dmTreeState();
+      if (e.button !== 0 || !t || !t.bounds) return;
+      if (e.target && e.target.closest && e.target.closest(".tree-node")) return;
+      dragging = true;
+      panStart = { x: e.clientX, y: e.clientY, vx: t.x, vy: t.y };
+      viewport.classList.add("panning");
+      try { viewport.setPointerCapture(e.pointerId); } catch (err) { /* noop */ }
+      hideTooltip();
+    });
+    viewport.addEventListener("pointermove", function (e) {
+      var t = dmTreeState();
+      if (!dragging || !t) return;
+      t.x = panStart.vx + (e.clientX - panStart.x);
+      t.y = panStart.vy + (e.clientY - panStart.y);
+      dmTreeApplyView();
+    });
+    function endPan(e) {
+      if (!dragging) return;
+      dragging = false;
+      viewport.classList.remove("panning");
+      try { viewport.releasePointerCapture(e.pointerId); } catch (err) { /* noop */ }
+    }
+    viewport.addEventListener("pointerup", endPan);
+    viewport.addEventListener("pointercancel", endPan);
+  }
+
+  function renderDeckModalTree() {
+    var viewport = document.getElementById("dm-tree-viewport");
+    if (!viewport) return;
+    var oldWorld = viewport.querySelector(".dm-tree-world");
+    if (oldWorld) oldWorld.remove();
+    var empty = document.getElementById("dm-tree-empty");
+    if (!state.flowBounds || !el.flowNodes || !el.flowNodes.children.length) {
+      state.deckModal.treeView = null;
+      if (empty) empty.classList.remove("hidden");
+      return;
+    }
+    if (empty) empty.classList.add("hidden");
+    viewport.classList.toggle("hide-node-names", !state.showNames);
+    var world = document.createElement("div");
+    world.className = "dm-tree-world";
+    world.style.width = state.flowBounds.w + "px";
+    world.style.height = state.flowBounds.h + "px";
+    var edges = el.flowEdges.cloneNode(true);
+    edges.removeAttribute("id");
+    edges.classList.add("dm-tree-edges");
+    var nodes = document.createElement("div");
+    nodes.className = "dm-tree-nodes";
+    nodes.innerHTML = el.flowNodes.innerHTML;
+    world.appendChild(edges);
+    world.appendChild(nodes);
+    viewport.appendChild(world);
+    state.deckModal.treeView = {
+      viewport: viewport,
+      world: world,
+      edges: edges,
+      nodes: nodes,
+      bounds: state.flowBounds,
+      scale: 1,
+      x: 0,
+      y: 0
+    };
+    bindDeckTreeViewport(viewport);
+  }
+
+  function selectDeckModalEvent(idx, opts) {
     if (!state.deckModal.items[idx]) return;
     state.deckModal.selected = idx;
     var nodes = el.modalBody.querySelectorAll(".dm-node");
@@ -2003,6 +2171,16 @@
       nodes[i].classList.toggle("active", Number(nodes[i].dataset.deckIdx) === idx);
     }
     renderDeckModalMain();
+    dmTreeHighlightSelected();
+    var current = state.deckModal.items[idx];
+    var tree = dmTreeState();
+    if ((!opts || !opts.fromTree) && current && current.node && tree && tree.bounds && tree.scale < 0.28) {
+      dmTreeFocusSelected(0.55);
+    }
+    if (opts && opts.fromTree) {
+      var active = el.modalBody.querySelector(".dm-node.active");
+      if (active && active.scrollIntoView) active.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
   }
 
   function openDeckModelModal() {
@@ -2014,6 +2192,10 @@
       return;
     }
     var items = buildDeckModalItems(result);
+    var nidToIndex = {};
+    items.forEach(function (item, idx) {
+      if (item.node) nidToIndex[String(item.node.nid)] = idx;
+    });
     state.modalSpellId = null;
     state.modalSource = null;
     state.deckModal = {
@@ -2021,7 +2203,9 @@
       selected: 0,
       open: true,
       query: "",
-      always: (result.deckModel.always || []).slice()
+      always: (result.deckModel.always || []).slice(),
+      nidToIndex: nidToIndex,
+      treeView: null
     };
     var nodeCount = items.filter(function (x) { return x.kindClass !== "phase"; }).length;
     var phaseCount = items.length - nodeCount;
@@ -2032,21 +2216,43 @@
     el.modalHead.innerHTML =
       '<div class="modal-icon" style="--type-color:#f0c75e"><img src="assets/wands/wand1.png" alt=""></div>' +
       '<div class="modal-title"><h3 id="modal-title">牌库模型</h3>' +
-      '<div class="modal-sub">Deck / Hand / Discard · 逐节点牌区状态 · 当前一轮模拟</div></div>';
+      '<div class="modal-sub">Deck / Hand / Discard · 逐节点牌区状态与预载逻辑图</div></div>';
     el.modalBody.innerHTML =
       '<div class="deck-model">' +
         '<aside class="dm-side">' +
           '<div class="dm-side-head"><strong>预载节点</strong><span>' + nodeCount + ' 节点 · ' + phaseCount + ' 阶段</span></div>' +
-          '<div class="dm-side-sub">按发生顺序排列；点选任意节点或阶段查看对应的牌区状态。</div>' +
+          '<div class="dm-side-sub">按发生顺序排列；点选节点或阶段查看对应的牌区状态。</div>' +
           '<div class="dm-side-search"><input id="dm-node-search" type="search" placeholder="筛选节点 / 法术名 / 英文 ID..." autocomplete="off"></div>' +
           '<div class="dm-node-list" id="dm-node-list">' + listHtml + '</div>' +
         '</aside>' +
-        '<section class="dm-main" id="dm-main"></section>' +
+        '<section class="dm-main" id="dm-main">' +
+          '<div class="dm-selected" id="dm-selected"></div>' +
+          '<div class="dm-tree" id="dm-tree">' +
+            '<div class="dm-tree-head">' +
+              '<div class="dm-tree-title">预载逻辑图</div>' +
+              '<div class="dm-tree-sub">滚轮缩放 · 拖动平移 · 点击节点同步选择</div>' +
+              '<button type="button" class="btn tiny ghost" id="dm-tree-fit" title="将整棵预载树适配到当前区域">适应</button>' +
+              '<button type="button" class="btn tiny ghost" id="dm-tree-focus" title="缩放并居中到当前选中的节点">定位</button>' +
+            '</div>' +
+            '<div class="dm-tree-viewport" id="dm-tree-viewport" aria-label="预载逻辑图">' +
+              '<div class="dm-tree-empty" id="dm-tree-empty">当前没有可显示的预载节点</div>' +
+            '</div>' +
+          '</div>' +
+          '<div class="dm-details" id="dm-details"></div>' +
+        '</section>' +
       '</div>';
     el.modalFoot.innerHTML = '<button class="btn ghost" data-modal-close="1">关闭</button>';
     el.modal.classList.add("deck-model-modal");
     el.modalBackdrop.classList.remove("hidden");
     renderDeckModalMain();
+    renderDeckModalTree();
+    dmTreeFit();
+    dmTreeHighlightSelected();
+    requestAnimationFrame(function () {
+      if (!state.deckModal.open) return;
+      dmTreeFit();
+      dmTreeHighlightSelected();
+    });
     hideTooltip();
     var search = document.getElementById("dm-node-search");
     if (search) setTimeout(function () { try { search.focus(); } catch (err) { /* noop */ } }, 0);
@@ -2350,6 +2556,7 @@
       '<h4>11. 牌库模型</h4>' +
       '<ul>' +
       '<li>右下工具栏「牌库模型」打开逐节点牌区快照。初始节点显示所有常规法术在牌库中的状态；始终施放来源单独列出。左侧按发生顺序列出预载树节点和阶段，并可用关键字、法术名或英文 ID 筛选；点选任意项会在右侧刷新牌库、手牌、弃牌堆三栏，保留卡牌顺序与当前剩余次数。</li>' +
+      '<li>牌库模型标题下方同时展示当前一轮的预载逻辑图（与主界面同一批节点与连线）。点选左侧节点时，图中对应节点会以金色高亮；直接点击图中的节点也会反向选中左侧条目。内嵌图支持滚轮缩放、拖动平移、「适应」和「定位」；树很大且当前缩放极小时，从左侧选中节点会自动放大定位。阶段快照不对应树节点，选中阶段时会清除节点高亮，此时点击「定位」会提示不对应。</li>' +
       '<li>节点快照取该节点刚进入预载树时的状态（子节点尚未展开）；魔杖刷新节点显示其执行后的牌区状态。每次施法另有两个阶段快照：预载完成（弃牌前）与弃牌后。节点/阶段快照由模拟引擎直接记录，不是界面反推。</li>' +
       '<li>始终施放不占牌库；每次施法以副本进入手牌，正常弃牌时销毁且不消耗次数。第一次刷新环会把手牌、牌库与弃牌堆的牌按法术槽位顺序重装回牌库（乱序杖会再次洗牌）；刷新前的牌因此不会进入正常弃牌次数结算。</li>' +
       '</ul>' +
@@ -2380,6 +2587,20 @@
     });
     el.modalClose.addEventListener("click", closeModal);
     el.modalBody.addEventListener("click", function (e) {
+      var treeNode = e.target.closest ? e.target.closest(".dm-tree-viewport .tree-node") : null;
+      if (treeNode) {
+        var idx = state.deckModal.nidToIndex[treeNode.dataset.nid];
+        if (idx != null) selectDeckModalEvent(idx, { fromTree: true });
+        return;
+      }
+      if (e.target.closest && e.target.closest("#dm-tree-fit")) {
+        dmTreeFit();
+        return;
+      }
+      if (e.target.closest && e.target.closest("#dm-tree-focus")) {
+        dmTreeFocusSelected();
+        return;
+      }
       var btn = e.target.closest ? e.target.closest(".dm-node") : null;
       if (!btn) return;
       selectDeckModalEvent(Number(btn.dataset.deckIdx));
@@ -3089,6 +3310,7 @@
       clearTimeout(resizeTimer);
       resizeTimer = setTimeout(function () {
         if (state.autoFit && state.flowBounds) fitView();
+        if (state.deckModal.open) dmTreeFit();
       }, 120);
     });
     // Prevent accidental browser file-open when dropping outside the app zones.
