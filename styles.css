@@ -279,6 +279,28 @@ img { -webkit-user-drag: none; }
   text-shadow: 0 0 10px rgba(240, 199, 94, 0.32);
 }
 .head-right { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.preset-select {
+  flex: 0 1 160px;
+  width: 160px;
+  min-width: 0;
+  max-width: 100%;
+  height: 28px;
+  padding: 0 6px;
+  border: 1px solid rgba(240, 199, 94, 0.32);
+  border-radius: 6px;
+  background: linear-gradient(180deg, rgba(60, 45, 13, 0.34), rgba(7, 20, 22, 0.78));
+  color: #f0d58f;
+  font-family: var(--sans);
+  font-size: 10px;
+  outline: none;
+  cursor: pointer;
+  color-scheme: dark;
+}
+.preset-select:hover { border-color: rgba(240, 199, 94, 0.58); color: #ffe4a6; }
+.preset-select:focus { border-color: rgba(240, 199, 94, 0.58); box-shadow: 0 0 0 2px rgba(240, 199, 94, 0.08); }
+.preset-select:disabled { opacity: 0.45; cursor: not-allowed; }
+.preset-select option, .preset-select optgroup { background: #061416; color: #dce9e9; }
+.preset-select optgroup { color: #f0c75e; font-weight: 700; }
 
 /* ---------------- base panel ---------------- */
 .base-scroll {

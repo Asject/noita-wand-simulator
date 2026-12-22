@@ -38,7 +38,13 @@
     sigma: "西格玛", omega: "欧米伽", zeta: "泽塔", duplicate: "法术复制",
     draw_random: "复制随机法术", draw_3_random: "复制三个随机法术", draw_random_x3: "复制随机法术三次"
   };
+  var WAND_PRESETS = Array.isArray(window.NOITA_WAND_PRESETS) ? window.NOITA_WAND_PRESETS : [];
+  var WAND_PRESET_BY_ID = {};
+  WAND_PRESETS.forEach(function (p) { WAND_PRESET_BY_ID[p.id] = p; });
   var WAND_SKINS = ["wand1.png", "wand0821.png", "wand_kantele.png", "wand2.png", "wand3.png", "wand4.png", "wand7.png", "wand9.png"];
+  WAND_PRESETS.forEach(function (p) {
+    if (p.skin && WAND_SKINS.indexOf(p.skin) < 0) WAND_SKINS.push(p.skin);
+  });
   var WAND_CURATED = Array.isArray(window.NOITA_WAND_LIBRARY) ? window.NOITA_WAND_LIBRARY : [];
   var WAND_FORMULAS = Array.isArray(window.NOITA_WAND_FORMULAS) ? window.NOITA_WAND_FORMULAS : [];
   var WAND_BUILDS = WAND_CURATED.concat(WAND_FORMULAS);
@@ -85,6 +91,7 @@
     alwaysCast: DEMO.alwaysCast.slice(),
     seed: 1337,
     skinIndex: 0,
+    wandPresetId: null,
     activeType: "全部",
     search: "",
     simulation: null,
@@ -617,6 +624,83 @@
   }
 
   // ---------------- base panel ----------------
+  // ---------------- special wand presets ----------------
+  function presetDisplayLabel(p) {
+    if (!p) return "";
+    return p.label + (p.variant ? " · " + p.variant : "");
+  }
+
+  function presetTooltip(p) {
+    if (!p) return "选择特殊法杖预设：更新名称、初始数值与贴图，不改变填充槽和始终施放。";
+    var parts = [];
+    if (p.officialName) parts.push("官方中文：" + p.officialName);
+    if (p.foreignName) parts.push(p.foreignName);
+    if (p.levelLabel) parts.push(p.levelLabel);
+    if (p.source) parts.push("来源：" + p.source);
+    if (p.capacity != null) parts.push("Wiki 容量：" + p.capacity);
+    if (typeof p.speed === "number" && p.speed !== 1) parts.push("速度加成 ×" + p.speed);
+    if (p.note) parts.push(String(p.note).replace(/[。；;\s]+$/g, ""));
+    parts.push("只应用名称、初始数值与贴图");
+    parts.push("不改变填充槽、始终施放与使用次数");
+    return presetDisplayLabel(p) + " · " + parts.join("；");
+  }
+
+  function buildPresetOptions() {
+    if (!el.presetSelect) return;
+    var groups = [
+      { key: "unique", label: "独有属性" },
+      { key: "random", label: "随机等级型（示例值）" }
+    ];
+    var html = '<option value="">特殊法杖预设…</option>';
+    groups.forEach(function (g) {
+      var list = WAND_PRESETS.filter(function (p) { return p.group === g.key; });
+      if (!list.length) return;
+      html += '<optgroup label="' + esc(g.label) + '">';
+      list.forEach(function (p) {
+        html += '<option value="' + esc(p.id) + '" title="' + esc(presetTooltip(p)) + '">' +
+          esc(presetDisplayLabel(p)) + '</option>';
+      });
+      html += '</optgroup>';
+    });
+    el.presetSelect.innerHTML = html;
+    el.presetSelect.disabled = !WAND_PRESETS.length;
+    syncPresetSelect();
+  }
+
+  function syncPresetSelect() {
+    if (!el.presetSelect) return;
+    var p = WAND_PRESET_BY_ID[state.wandPresetId];
+    el.presetSelect.value = p ? p.id : "";
+    el.presetSelect.title = presetTooltip(p);
+  }
+
+  function clearWandPreset() {
+    if (!state.wandPresetId) return;
+    state.wandPresetId = null;
+    syncPresetSelect();
+  }
+
+  function applyWandPreset(id) {
+    var p = WAND_PRESET_BY_ID[id];
+    if (!p) return false;
+    var s = p.stats || {};
+    state.wand.name = presetDisplayLabel(p).slice(0, 32) || "法杖";
+    state.wand.shuffle = !!s.shuffle;
+    state.wand.spellsPerCast = Math.max(1, Math.min(26, Math.round(Number(s.spellsPerCast) || 1)));
+    state.wand.castDelay = Number(s.castDelay) || 0;
+    state.wand.rechargeTime = Number(s.rechargeTime) || 0;
+    state.wand.manaMax = Math.max(0, Math.round(Number(s.manaMax) || 0));
+    state.wand.manaCharge = Math.max(0, Math.round(Number(s.manaCharge) || 0));
+    state.wand.spread = Number(s.spread) || 0;
+    var skinIdx = WAND_SKINS.indexOf(p.skin);
+    if (skinIdx >= 0) state.skinIndex = skinIdx;
+    state.wandPresetId = p.id;
+    syncInputsFromState();
+    updateNow();
+    showToast("已应用预设：" + presetDisplayLabel(p) + "（名称 / 数值 / 贴图）");
+    return true;
+  }
+
   function syncInputsFromState() {
     el.wandName.value = state.wand.name;
     el.wandShuffle.checked = !!state.wand.shuffle;
@@ -629,18 +713,33 @@
     el.wandImage.src = "assets/wands/" + WAND_SKINS[state.skinIndex];
     el.brandImage.src = "assets/wands/" + WAND_SKINS[state.skinIndex];
     updateDeckFooter();
+    syncPresetSelect();
   }
 
   function bindBaseInputs() {
     el.wandName.addEventListener("input", function () {
-      state.wand.name = el.wandName.value.trim().slice(0, 32) || "法杖";
+      var name = el.wandName.value.trim().slice(0, 32) || "法杖";
+      if (state.wand.name !== name) clearWandPreset();
+      state.wand.name = name;
       scheduleUpdate();
     });
     el.wandShuffle.addEventListener("change", function () {
+      if (!!state.wand.shuffle !== !!el.wandShuffle.checked) clearWandPreset();
       state.wand.shuffle = el.wandShuffle.checked;
       updateDeckFooter();
       scheduleUpdate();
     });
+    if (el.presetSelect) {
+      el.presetSelect.addEventListener("change", function () {
+        var id = el.presetSelect.value;
+        if (!id) {
+          state.wandPresetId = null;
+          syncPresetSelect();
+          return;
+        }
+        applyWandPreset(id);
+      });
+    }
     bindNumber(el.wandSpellsPerCast, "spellsPerCast", { integer: true, min: 1, max: 26 });
     bindNumber(el.wandCastDelay, "castDelay", { min: -99, max: 99 });
     bindNumber(el.wandRecharge, "rechargeTime", { min: -99, max: 99 });
@@ -667,6 +766,7 @@
       if (opts.integer) v = Math.round(v);
       if (opts.min != null && v < opts.min) v = opts.min;
       if (opts.max != null && v > opts.max) v = opts.max;
+      if (state.wand[key] !== v) clearWandPreset();
       state.wand[key] = v;
       scheduleUpdate();
     });
@@ -676,6 +776,7 @@
       if (opts.integer) v = Math.round(v);
       if (opts.min != null) v = Math.max(opts.min, v);
       if (opts.max != null) v = Math.min(opts.max, v);
+      if (state.wand[key] !== v) clearWandPreset();
       state.wand[key] = v;
       input.value = v;
       scheduleUpdate();
@@ -684,6 +785,7 @@
 
   function cycleSkin() {
     state.skinIndex = (state.skinIndex + 1) % WAND_SKINS.length;
+    clearWandPreset();
     el.wandImage.src = "assets/wands/" + WAND_SKINS[state.skinIndex];
     el.brandImage.src = "assets/wands/" + WAND_SKINS[state.skinIndex];
     scheduleUpdate();
@@ -2226,7 +2328,7 @@
       '<h4>7. 法杖库</h4>' +
       '<p>顶栏「法杖库」打开的是一个独立注释界面，当前共 <b>' + WAND_BUILDS.length + '</b> 套：<b>' + WAND_CURATED.length + '</b> 套带精讲注释的成熟配方，以及 <b>' + WAND_FORMULAS.length + '</b> 条从中文 Wiki 页面 Wand / Wand2 模板自动整理的公式，覆盖输出、高伤、机动、传送、跃迁、机制与终局。左侧可按分类和「Wiki 来源」筛选，搜索支持页面名、法术名与关键词。点击条目会把配方与法杖数值<b>自动装填</b>到主界面，右侧显示来源、配方与 Wiki 说明；可关闭后查看装填结果，也可用「撤销载入」逐步恢复。自动整理条目附页面模板说明摘要；复杂公式可能被引擎近似或截断。装填会把所有法术的次数恢复默认，并在发生覆盖时提示；撤销载入会连同次数设置一起恢复。多数演示杖沿用 Wiki 的 5000 蓝 / 2500 回蓝数值，真实法杖请按自己的数值编辑。</p>' +
       '<h4>8. 数据与来源</h4>' +
-      '<p>法术名称、描述、蓝耗、抽取数、施放延迟、充能延迟、图标等来自中文 Noita Wiki 的 <code>Module:DataQuery/Spells</code> 与汉化数据模块，快照日期 2026-12-21。法杖库的精讲配方与自动整理的 Wiki 公式来自本地 Wiki 页面快照，覆盖 40 余个攻略、法术、机制与结局页面；自动整理会过滤数值范围、施放数“任意”、空牌库和与精讲重复的模板，合并重复公式的来源。Wiki 内容遵循 CC BY-NC-SA 3.0；本项目仅用于个人学习与离线查阅。</p>' +
+      '<p>法术名称、描述、蓝耗、抽取数、施放延迟、充能延迟、图标等来自中文 Noita Wiki 的 <code>Module:DataQuery/Spells</code> 与汉化数据模块，快照日期 2026-12-21。特殊法杖预设的名称、数值和贴图来自中文 Wiki《法杖》《法杖生成》页面；随机等级型使用代表性示例值。法杖库的精讲配方与自动整理的 Wiki 公式来自本地 Wiki 页面快照，覆盖 40 余个攻略、法术、机制与结局页面；自动整理会过滤数值范围、施放数“任意”、空牌库和与精讲重复的模板，合并重复公式的来源。Wiki 内容遵循 CC BY-NC-SA 3.0；本项目仅用于个人学习与离线查阅。</p>' +
       '<h4>9. 多选、复制粘贴与删除</h4>' +
       '<ul>' +
       '<li>单击法术库或填充槽里的法术可选中一张；按住 Ctrl（Mac 为 ⌘）点击可加入或移除多选。点击其他法术只选中它，点击空白处、切换搜索/分类或按 Esc 取消选择。</li>' +
@@ -2250,6 +2352,12 @@
       '<li>右下工具栏「牌库模型」打开逐节点牌区快照。初始节点显示所有常规法术在牌库中的状态；始终施放来源单独列出。左侧按发生顺序列出预载树节点和阶段，并可用关键字、法术名或英文 ID 筛选；点选任意项会在右侧刷新牌库、手牌、弃牌堆三栏，保留卡牌顺序与当前剩余次数。</li>' +
       '<li>节点快照取该节点刚进入预载树时的状态（子节点尚未展开）；魔杖刷新节点显示其执行后的牌区状态。每次施法另有两个阶段快照：预载完成（弃牌前）与弃牌后。节点/阶段快照由模拟引擎直接记录，不是界面反推。</li>' +
       '<li>始终施放不占牌库；每次施法以副本进入手牌，正常弃牌时销毁且不消耗次数。第一次刷新环会把手牌、牌库与弃牌堆的牌按法术槽位顺序重装回牌库（乱序杖会再次洗牌）；刷新前的牌因此不会进入正常弃牌次数结算。</li>' +
+      '</ul>' +
+      '<h4>12. 特殊法杖预设</h4>' +
+      '<ul>' +
+      '<li>左上「法杖 · 初始数值」标题栏中的金色下拉框是特殊法杖预设，数据来自中文 Wiki《法杖》和《法杖生成》。选择后会更新法杖名称、可编辑初始数值与贴图；不会改动当前填充槽、始终施放、使用次数或种子。</li>' +
+      '<li>具有独有属性的法杖，区间数值取区间中值；标注「随机等级型」的法杖在 Wiki 中只给出等级/生成方案，预设使用按等级整理的示例值，可应用后手动微调。维基容量和速度加成会显示在悬停说明中，但不参与当前模拟器（容量固定为 ∞，速度不参与伤害/抽取模拟）。</li>' +
+      '<li>固定始终施放与固定法术顺序记录在预设数据中，并出现在下拉项说明里，但不会自动写入填充槽或始终施放槽。</li>' +
       '</ul>' +
       '</div>';
     el.modalFoot.innerHTML = '<button class="btn ghost" data-modal-close="1">知道了</button>';
@@ -2384,6 +2492,7 @@
       useOverrides: cloneUseOverrides(state.useOverrides),
       seed: state.seed,
       skinIndex: state.skinIndex,
+      presetId: state.wandPresetId || null,
       autoFit: !!state.autoFit,
       view: { scale: state.view.scale, x: state.view.x, y: state.view.y }
     };
@@ -2403,6 +2512,7 @@
     state.useOverrides = cloneUseOverrides(snap.useOverrides);
     state.seed = snap.seed == null ? 1337 : snap.seed;
     state.skinIndex = (typeof snap.skinIndex === "number" && WAND_SKINS[snap.skinIndex]) ? snap.skinIndex : 0;
+    state.wandPresetId = (snap.presetId && WAND_PRESET_BY_ID[snap.presetId]) ? snap.presetId : null;
     state.autoFit = snap.autoFit !== false;
     state.view = (snap.view && typeof snap.view.scale === "number")
       ? { scale: snap.view.scale, x: snap.view.x, y: snap.view.y }
@@ -2610,6 +2720,7 @@
       manaCharge: Number(w.manaCharge) || 0,
       spread: Number(w.spread) || 0
     };
+    state.wandPresetId = null;
     state.deck = (build.deck || []).map(function (id) {
       return { uid: state.nextUid++, id: id };
     });
@@ -2777,6 +2888,7 @@
       castDelay: DEMO.castDelay, rechargeTime: DEMO.rechargeTime,
       manaMax: DEMO.manaMax, manaCharge: DEMO.manaCharge, spread: DEMO.spread
     };
+    state.wandPresetId = null;
     state.alwaysCast = DEMO.alwaysCast.slice();
     state.seed = 1337;
     state.skinIndex = 0;
@@ -2995,6 +3107,7 @@
   function init() {
     el = {
       wandName: $("wand-name"),
+      presetSelect: $("wand-preset-select"),
       wandShuffle: $("wand-shuffle"),
       wandSpellsPerCast: $("wand-spells-per-cast"),
       wandCastDelay: $("wand-cast-delay"),
@@ -3096,6 +3209,7 @@
       wandbookNote: $("wandbook-note")
     };
 
+    buildPresetOptions();
     state.deck = [];
     initDemoDeck();
     syncInputsFromState();
