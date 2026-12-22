@@ -95,6 +95,7 @@
     drag: null,
     modalSpellId: null,
     modalSource: null,
+    deckModal: { items: [], selected: 0, open: false, query: "", always: [] },
     flowBounds: null,
     nodeByNid: {},
     hoverNid: null,
@@ -1111,7 +1112,7 @@
     }
     if (el.resRechargeSub) {
       if (!hasCasts) el.resRechargeSub.textContent = "本轮合计 · 未施法";
-      else if (eff.rechargeSkipped) el.resRechargeSub.textContent = "刷新环：跳过充能（简化）";
+      else if (eff.rechargeSkipped) el.resRechargeSub.textContent = "刷新环：跳过充能 · 重装牌库";
       else el.resRechargeSub.textContent = "本轮合计 · 实际最短 1 帧";
     }
 
@@ -1148,7 +1149,7 @@
       } else if (!sum.roundComplete) {
         alertText = "这一轮未能完整结束（可能无法抽取法术）。统计为当前模拟进度。";
       } else if (eff.rechargeSkipped) {
-        alertText = "检测到魔杖刷新：本轮提前结束并跳过充能（该行为在本模拟器中为简化展示）。";
+        alertText = "检测到魔杖刷新：牌库已按刷新规则重装；本模拟器在该次施法后结束本轮，未继续模拟后续充能与下一轮施法。";
         alertClass = "info";
       } else if (sum.wrapped) {
         alertText = "本轮发生回绕：回绕后本次施法结束，法杖进入充能。";
@@ -1622,7 +1623,7 @@
         '<div class="tt-line"><span>该块散射</span><b>' + esc(fmtDeg(node.spread)) + '</b></div>' +
         '<div class="tt-line"><span>预载结束法力</span><b>' + esc(fmtNum(node.manaAfter, 1)) + '</b></div>' +
         (node.noProjectileDelay ? '<div class="tt-note">本次施法没有生成投射物：按规则不应用施放延迟，只应用充能时间。</div>' : '') +
-        (node.resetSeen ? '<div class="tt-note">该块含刷新环：本轮提前结束（简化）。</div>' : '') +
+        (node.resetSeen ? '<div class="tt-note">该块含刷新环：牌库已重装；本轮在该次施法后结束（后续充能与下一轮施法未继续模拟）。</div>' : '') +
         (node.wrapped ? '<div class="tt-note">该块发生回绕：本轮结束后进入充能。</div>' : '');
     }
     if (node.kind === "skip") {
@@ -1675,10 +1676,292 @@
     return (d.seconds > 0 ? "+" : "") + fmtNum(d.seconds, 2) + "s";
   }
 
+  // ---------------- deck model modal ----------------
+  function buildDeckNodeMap(root) {
+    var map = {};
+    (function walk(node) {
+      if (!node) return;
+      map[node.nid] = node;
+      (node.children || []).forEach(walk);
+    })(root);
+    return map;
+  }
+
+  function buildDeckModalItems(result) {
+    var dm = result && result.deckModel;
+    if (!dm || !Array.isArray(dm.events)) return [];
+    var nodeMap = buildDeckNodeMap(result.root);
+    var items = [];
+    dm.events.forEach(function (ev) {
+      if (!ev || !ev.snapshot) return;
+      if (ev.type === "phase") {
+        var pre = ev.phase === "preload-end";
+        items.push({
+          event: ev,
+          node: null,
+          label: "施法 " + ev.castIndex + (pre ? " · 预载完成（弃牌前）" : " · 弃牌后"),
+          kindLabel: "阶段快照",
+          kindClass: "phase",
+          typeClass: "",
+          depth: ev.depth || 0,
+          tag: "阶段",
+          simplified: false,
+          note: "",
+          sub: pre
+            ? "本次施法预载结束、尚未进行常规弃牌。手牌中仍是本次施法抽到的法术。"
+            : "常规弃牌与使用次数结算完成后的牌区状态。",
+          searchText: "施法 " + ev.castIndex + (pre ? " 预载完成 弃牌前 阶段" : " 弃牌后 阶段")
+        });
+        return;
+      }
+      var node = nodeMap[ev.nid];
+      if (!node) return;
+      var label = "";
+      var kindLabel = "法术节点";
+      var kindClass = "";
+      var typeCls = "";
+      var tag = "";
+      var sub = "该节点刚进入预载树时的牌区状态；它产生的子节点尚未展开。";
+      var simplified = !!node.isSimplified;
+      var note = node.note || "";
+      if (node.kind === "root") {
+        label = "初始状态";
+        kindLabel = "初始节点";
+        kindClass = "kind-root";
+        tag = "初始";
+        simplified = false;
+        note = "";
+        sub = "初始节点：所有常规法术都在牌库中，手牌和弃牌堆为空。始终施放法术单独列出。";
+      } else if (node.kind === "cast") {
+        label = "施法 " + node.index + " · 开始";
+        kindLabel = "施法节点";
+        kindClass = "kind-cast";
+        tag = "施法";
+        simplified = false;
+        note = "";
+        sub = "本次施法开始时的牌区状态；始终施放与本次施法的首次抽取尚未展开。";
+      } else if (node.kind === "skip") {
+        label = "跳过 · " + (node.name || "无效法术");
+        kindLabel = "无效抽取";
+        kindClass = "kind-skip";
+        tag = "跳过";
+        simplified = false;
+        note = "";
+        sub = "无效抽取（" + (node.reason || "无法抽取") + "）：该牌直接进入弃牌堆，不进入手牌，也不消耗抽取数。";
+      } else {
+        var spell = node.spell || (node.spellId ? getSpell(node.spellId) : null);
+        typeCls = spell ? typeClass(spell.type) : "";
+        label = node.name || (spell ? spell.name : "法术");
+        if (node.isAlways) {
+          label = "始终 · " + label;
+          kindLabel = "始终施放节点";
+          tag = "始终";
+        } else if (node.isCopy) {
+          label = "复制 · " + label;
+          kindLabel = "复制节点";
+          tag = "复制";
+        }
+        if (node.cls && node.cls.isReset && !node.isCopy) {
+          kindLabel = "魔杖刷新节点";
+          tag = "刷新";
+          sub = "该节点执行后的牌区状态：手牌与牌库按刷新规则重装；仍有剩余抽取时会继续从新牌库抽取。";
+        }
+      }
+      var searchText = label + " " + kindLabel + " " + (node.spellId || "") + " " +
+        (node.spell && node.spell.nameEn ? node.spell.nameEn : "") + " " + (node.note || "");
+      items.push({
+        event: ev,
+        node: node,
+        label: label,
+        kindLabel: kindLabel,
+        kindClass: kindClass,
+        typeClass: typeCls,
+        depth: ev.depth == null ? (node.depth || 0) : ev.depth,
+        tag: tag,
+        simplified: simplified,
+        note: note,
+        searchText: searchText,
+        sub: sub
+      });
+    });
+    return items;
+  }
+
+  function deckNodeItemHtml(item, idx) {
+    var cls = "dm-node";
+    if (item.kindClass) cls += " " + item.kindClass;
+    if (item.typeClass) cls += " " + item.typeClass;
+    if (idx === state.deckModal.selected) cls += " active";
+    var indent = 6 + Math.min(item.depth || 0, 12) * 10;
+    var tag = item.tag ? '<span class="dm-node-tag">' + esc(item.tag) + '</span>' : '';
+    return '<button type="button" class="' + cls + '" data-deck-idx="' + idx + '" style="padding-left:' + indent + 'px" title="' +
+      esc(item.label + " · " + item.kindLabel) + '">' +
+      '<span class="dm-dot"></span><span class="dm-node-text">' + esc(item.label) + '</span>' + tag + '</button>';
+  }
+
+  function renderDeckModalNodeList() {
+    var host = document.getElementById("dm-node-list");
+    if (!host) return;
+    var q = String(state.deckModal.query || "").trim().toLowerCase();
+    var html = "";
+    state.deckModal.items.forEach(function (item, idx) {
+      if (q) {
+        var hay = String(item.searchText || (item.label + " " + item.kindLabel + " " + (item.note || ""))).toLowerCase();
+        if (hay.indexOf(q) < 0) return;
+      }
+      html += deckNodeItemHtml(item, idx);
+    });
+    host.innerHTML = html || '<div class="dm-node-empty">没有匹配的节点</div>';
+  }
+
+  function deckUseHtml(card) {
+    if (card.uses === null) {
+      if (card.originalUses === null || card.originalUses === undefined) return "";
+      return '<span class="dm-card-uses infinite" title="使用次数：∞（无限法术）">∞</span>';
+    }
+    if (typeof card.uses !== "number") return "";
+    var zero = card.uses <= 0;
+    return '<span class="dm-card-uses' + (zero ? " zero" : "") + '" title="当前剩余使用次数：' + card.uses + '">×' +
+      esc(String(card.uses)) + '</span>';
+  }
+
+  function deckCardHtml(card, opts) {
+    opts = opts || {};
+    var spell = getSpell(card.id);
+    if (!spell) {
+      return '<div class="dm-card"><span class="dm-card-name">' + esc(card.id || "未知法术") + '</span></div>';
+    }
+    var cls = "dm-card " + typeClass(spell.type);
+    if (card.alwaysCopy) cls += " always-copy";
+    if (opts.source) cls += " source";
+    var tag = card.alwaysCopy ? '<span class="dm-card-tag">始终副本</span>' : "";
+    var title = spell.name + " · " + spell.id + " · " + spell.type;
+    if (typeof card.uses === "number") title += " · 剩余使用次数 " + card.uses;
+    else if (card.uses === null) title += " · 无限使用次数";
+    return '<div class="' + cls + '" title="' + esc(title) + '">' +
+      '<img src="assets/icons/' + esc(spell.id) + '.png" alt="">' +
+      '<span class="dm-card-main"><span class="dm-card-name">' + esc(spell.name) + '</span>' + tag + '</span>' +
+      deckUseHtml(card) + '</div>';
+  }
+
+  function deckZoneHtml(zone, title, order, cards) {
+    cards = cards || [];
+    var rows = cards.length
+      ? cards.map(function (card) { return deckCardHtml(card); }).join("")
+      : '<div class="dm-empty">空</div>';
+    return '<div class="dm-zone ' + zone + '">' +
+      '<div class="dm-zone-head"><span class="dm-zone-title">' + title + '</span>' +
+      '<span class="dm-zone-count">' + cards.length + ' 张</span></div>' +
+      '<div class="dm-zone-order">' + order + '</div>' +
+      '<div class="dm-cards">' + rows + '</div></div>';
+  }
+
+  function renderDeckModalMain() {
+    var host = document.getElementById("dm-main");
+    if (!host) return;
+    var item = state.deckModal.items[state.deckModal.selected];
+    if (!item) {
+      host.innerHTML = '<div class="dm-empty">当前没有可用的牌区快照</div>';
+      return;
+    }
+    var snap = item.event.snapshot || { deck: [], hand: [], discard: [] };
+    var always = state.deckModal.always || [];
+    var alwaysHtml = always.length
+      ? always.map(function (card) { return deckCardHtml(card, { source: true }); }).join("")
+      : '<div class="dm-always-empty">无始终施放法术</div>';
+    var badges = [];
+    if (item.tag) badges.push('<span class="dm-node-tag">' + esc(item.tag) + '</span>');
+    if (item.simplified) badges.push('<span class="dm-node-tag">≈ 简化</span>');
+    var noteHtml = item.note
+      ? '<div class="dm-selected-sub dm-note">模拟说明：' + esc(item.note) + '</div>'
+      : "";
+    host.innerHTML =
+      '<div class="dm-selected">' +
+        '<div class="dm-selected-kicker">' + esc(item.kindLabel) + '</div>' +
+        '<div class="dm-selected-title">' + esc(item.label) + badges.join("") + '</div>' +
+        '<div class="dm-selected-sub">' + esc(item.sub) + '</div>' + noteHtml +
+      '</div>' +
+      '<div class="dm-always">' +
+        '<div class="dm-always-head"><strong>始终施放来源</strong><span>不占牌库 · 每轮复制入手牌，弃牌时销毁</span></div>' +
+        '<div class="dm-always-list">' + alwaysHtml + '</div>' +
+      '</div>' +
+      '<div class="dm-zones">' +
+        deckZoneHtml("deck", "牌库", "下一张在最上", snap.deck) +
+        deckZoneHtml("hand", "手牌", "按抽取 / 执行顺序", snap.hand) +
+        deckZoneHtml("discard", "弃牌堆", "按弃牌顺序", snap.discard) +
+      '</div>' +
+      '<div class="dm-foot"><b>节点</b>：刚进入预载树时（子节点尚未展开）。<b>阶段</b>：该次施法预载完成（弃牌前）和常规弃牌结算后。始终施放不占牌库；使用次数在弃牌阶段结算，耗尽次数的手牌会从牌区中抹去。</div>';
+  }
+
+  function selectDeckModalEvent(idx) {
+    if (!state.deckModal.items[idx]) return;
+    state.deckModal.selected = idx;
+    var nodes = el.modalBody.querySelectorAll(".dm-node");
+    for (var i = 0; i < nodes.length; i++) {
+      nodes[i].classList.toggle("active", Number(nodes[i].dataset.deckIdx) === idx);
+    }
+    renderDeckModalMain();
+  }
+
+  function openDeckModelModal() {
+    // 确保打开时使用的是当前输入的模拟结果，同时清掉可能尚未执行的节流更新。
+    if (typeof updateNow === "function") updateNow();
+    var result = state.simulation;
+    if (!result || !result.deckModel) {
+      showToast("当前还没有可用的牌区快照");
+      return;
+    }
+    var items = buildDeckModalItems(result);
+    state.modalSpellId = null;
+    state.modalSource = null;
+    state.deckModal = {
+      items: items,
+      selected: 0,
+      open: true,
+      query: "",
+      always: (result.deckModel.always || []).slice()
+    };
+    var nodeCount = items.filter(function (x) { return x.kindClass !== "phase"; }).length;
+    var phaseCount = items.length - nodeCount;
+    var listHtml = "";
+    items.forEach(function (item, idx) { listHtml += deckNodeItemHtml(item, idx); });
+    if (!listHtml) listHtml = '<div class="dm-node-empty">没有可用节点</div>';
+
+    el.modalHead.innerHTML =
+      '<div class="modal-icon" style="--type-color:#f0c75e"><img src="assets/wands/wand1.png" alt=""></div>' +
+      '<div class="modal-title"><h3 id="modal-title">牌库模型</h3>' +
+      '<div class="modal-sub">Deck / Hand / Discard · 逐节点牌区状态 · 当前一轮模拟</div></div>';
+    el.modalBody.innerHTML =
+      '<div class="deck-model">' +
+        '<aside class="dm-side">' +
+          '<div class="dm-side-head"><strong>预载节点</strong><span>' + nodeCount + ' 节点 · ' + phaseCount + ' 阶段</span></div>' +
+          '<div class="dm-side-sub">按发生顺序排列；点选任意节点或阶段查看对应的牌区状态。</div>' +
+          '<div class="dm-side-search"><input id="dm-node-search" type="search" placeholder="筛选节点 / 法术名 / 英文 ID..." autocomplete="off"></div>' +
+          '<div class="dm-node-list" id="dm-node-list">' + listHtml + '</div>' +
+        '</aside>' +
+        '<section class="dm-main" id="dm-main"></section>' +
+      '</div>';
+    el.modalFoot.innerHTML = '<button class="btn ghost" data-modal-close="1">关闭</button>';
+    el.modal.classList.add("deck-model-modal");
+    el.modalBackdrop.classList.remove("hidden");
+    renderDeckModalMain();
+    hideTooltip();
+    var search = document.getElementById("dm-node-search");
+    if (search) setTimeout(function () { try { search.focus(); } catch (err) { /* noop */ } }, 0);
+  }
+
+  function handleDeckModalInput(e) {
+    if (!e.target || e.target.id !== "dm-node-search" || !state.deckModal.open) return;
+    state.deckModal.query = e.target.value || "";
+    renderDeckModalNodeList();
+  }
+
   // ---------------- modal ----------------
   function openSpellModal(spellId, source) {
     var spell = getSpell(spellId);
     if (!spell) return;
+    el.modal.classList.remove("deck-model-modal");
+    state.deckModal.open = false;
     state.modalSpellId = spellId;
     state.modalSource = source || null;
     var cls = spell._cls || {};
@@ -1790,6 +2073,8 @@
 
   function openDpsModal() {
     var d = state.dps;
+    el.modal.classList.remove("deck-model-modal");
+    state.deckModal.open = false;
     state.modalSpellId = null;
     state.modalSource = null;
     el.modalHead.innerHTML =
@@ -1888,6 +2173,8 @@
   }
 
   function openRulesModal() {
+    el.modal.classList.remove("deck-model-modal");
+    state.deckModal.open = false;
     state.modalSpellId = null;
     state.modalSource = null;
     el.modalHead.innerHTML =
@@ -1897,7 +2184,7 @@
     el.modalBody.innerHTML =
       '<div class="rules">' +
       '<h4>1. 这里的“一轮施法”</h4>' +
-      '<p>从当前牌库开始（乱序杖会先用种子洗牌），依次施放，直到牌库耗尽、发生回绕、出现魔杖刷新，或因无法支付/使用次数耗尽而终止。施法块之间会按施放延迟等待并恢复法力；最后一块的施放延迟与整轮充能同时倒计时。模拟默认从<b>满蓝</b>开始。</p>' +
+      '<p>从当前牌库开始（乱序杖会先用种子洗牌），依次施放。每次施法按预载规则抽取；牌库空而仍需抽牌且弃牌堆有牌时会回绕，本轮随后进入充能。第一次魔杖刷新会按槽位顺序重装牌库，本次施法若还有剩余抽取会继续从新牌库抽（刷新环施法）；同一次施法第二次刷新会强制结束预载。本模拟器在含刷新环的这次施法后结束本轮（不继续模拟后续充能后的下一轮施法），并跳过本轮充能统计。施法块之间会按施放延迟等待并恢复法力；最后一块的施放延迟与整轮充能同时倒计时。模拟默认从<b>满蓝</b>开始。</p>' +
       '<h4>2. 图怎么读</h4>' +
       '<ul>' +
       '<li><span class="k">根节点</span>是法杖；金色圆点节点是<b>施法块</b>（每次点击施放一次）。</li>' +
@@ -1905,23 +2192,25 @@
       '<li><span class="k">连线颜色</span>：金=施法/始终施放，蓝=普通抽取，绿=多重施放，红=触发/定时/失效载荷，橙=储存载荷（空心蛋），紫=复制/分裂。</li>' +
       '<li>边上的数字是<b>该父节点下的抽取顺序</b>；“始终”“复制”“随机”“目标”等是特殊关系。</li>' +
       '<li>≈ 表示该节点包含本模拟器的可解释简化；悬停或点击可看详情。</li>' +
+      '<li>右下工具栏的「牌库模型」按钮会打开逐节点牌区快照界面，详见第 11 条。</li>' +
       '</ul>' +
       '<h4>3. 数值口径</h4>' +
       '<ul>' +
       '<li><span class="k">施放延迟（首块）</span> = 法杖基础施放延迟 + 根施法块内直接法术的施放延迟修正；触发载荷块不参与施放延迟。</li>' +
-      '<li><span class="k">充能时间（本轮合计）</span> = 法杖基础充能时间 + 本轮所有实际执行法术的充能修正；触发载荷、始终施放也会累计。刷新环时跳过充能。</li>' +
+      '<li><span class="k">充能时间（本轮合计）</span> = 法杖基础充能时间 + 本轮所有实际执行法术的充能修正；触发载荷、始终施放也会累计。刷新环会按刷新规则重装牌库；本模拟器在含刷新环的施法结束后跳过本轮充能。</li>' +
       '<li><span class="k">散射</span> = 法杖基础散射 + 对应施法块内法术的散射修正；不包含投射物自身的散布角。</li>' +
       '<li>实际施放间隔最低按 1 帧（1/60 秒）计算；链锯的“把施放延迟设为 0”按顺序生效。</li>' +
       '<li>若一次施法没有生成任何投射物/静态投射物/材料，则该次施法不应用施放延迟，只应用充能时间。本模拟器按施法块中出现的法术类型判断，可能有少量近似。</li>' +
       '<li>法力：预载时按顺序扣蓝；蓝不足或使用次数为 0 时按“无效抽取”跳过（不消耗抽取数）；蓝耗为负的法术可回蓝；预载结束削去超出上限的部分。</li>' +
+      '<li><span class="k">使用次数结算</span>：抽到时不立即扣次数，而是在本次施法的正常弃牌阶段结算。实用/其他类别总会尝试扣 1 次；其他类别只有在本次手牌中出现过投射物、静态投射物或材料法术时才会扣。始终施放副本直接抹消、不扣次数、不进入弃牌堆；刚耗尽次数（变为 0）的手牌也直接抹消，不进入弃牌堆。刷新环会绕过这套正常弃牌结算。</li>' +
       '<li><span class="k">使用次数修改</span>：右键任意法术打开详情，在“使用次数调整”里可将有限次数法术的起始剩余次数设为 0–上限；若该法术可被无限法术天赋影响，还可设为 ∞。修改按法术 ID 作用于当前法杖里的所有同名法术（填充槽与始终施放），不是只改当前这一张牌；0 次会按无效抽取跳过，∞ 表示模拟无限法术天赋生效且不消耗次数。加载法杖库/示例或清空法杖会恢复默认次数，撤销载入会恢复载入前的次数设置。</li>' +
       '</ul>' +
       '<h4>4. 已实现 / 部分实现</h4>' +
       '<ul>' +
-      '<li><b>已实现：</b>牌库/手牌/弃牌堆、预载抽取、回绕、始终施放、多重施放、修正、触发/定时/失效触发、延迟施放、储存空心蛋、链锯设延迟、法力与次数、施法延迟/充能/散射统计、乱序洗牌种子。</li>' +
-      '<li><b>部分实现（≈）：</b>阿尔法/伽马/陶/缪/斐/西格玛/欧米伽、法术复制、随机复制、随机法术/投射物/静态投射物、泽塔、追加触发/定时/失效触发、一分为多、穷尽施法、刷新环、条件法术。</li>' +
+      '<li><b>已实现：</b>牌库/手牌/弃牌堆、预载抽取、回绕、始终施放（副本进入手牌）、弃牌阶段次数结算、0 次牌无效抽取/耗尽手牌抹消、多重施放、修正、触发/定时/失效触发、延迟施放、储存空心蛋、链锯设延迟、法力与次数、施法延迟/充能/散射统计、乱序洗牌种子、节点/阶段牌区快照（牌库模型）、第一次刷新环重装牌库与刷新环施法。</li>' +
+      '<li><b>部分实现（≈）：</b>阿尔法/伽马/陶/缪/斐/西格玛/欧米伽、法术复制、随机复制、随机法术/投射物/静态投射物、泽塔、追加触发/定时/失效触发、一分为多、穷尽施法、刷新环（后续轮次）。</li>' +
       '<li>对于复制体，本模拟器通常不扣蓝、不扣使用次数、不累加时序；批量复制（缪/斐/西格玛/欧米伽等）不再展开复制体自身的后续抽取，以免树无限膨胀。</li>' +
-      '<li>追加触发按“目标 + 1 抽载荷”近似展开；一分为多按“目标 + N-1 个复制体”近似；刷新环视为本轮立即结束并跳过充能（不会模拟其后的再次装填/连续刷新）。</li>' +
+      '<li>追加触发按“目标 + 1 抽载荷”近似展开；一分为多按“目标 + N-1 个复制体”近似。刷新环会模拟第一次刷新后的牌库重装、剩余抽取继续、第二次刷新强制结束预载与重装后的槽位排序；但本模拟器在含刷新环的这次施法后结束本轮，不继续模拟后续充能后的下一轮施法，始终施放副本在刷新后的精确穿插位置也仍是近似。</li>' +
       '<li>条件法术（IF_*）默认按“可执行”处理，不根据血量/敌人/投射物数量求值。</li>' +
       '</ul>' +
       '<h4>5. 未模拟</h4>' +
@@ -1956,6 +2245,12 @@
       '<li>不计算目标抗性、暴击抗性、爆炸范围与衰减、穿透/反弹/多段命中、持续每帧伤害、角色染血、天赋、额外修正和目标已有状态；默认单目标、全部投射物命中。穿透、链锯、光束等多段法术按数据中的单次伤害估算。</li>' +
       '<li>模拟每轮从满蓝开始；DPS 不判断连续多轮时蓝量或使用次数是否可持续，也不判断储存载荷被主动触发后的输出。模拟树被截断或包含简化展开时，DPS 只能作为估算。</li>' +
       '</ul>' +
+      '<h4>11. 牌库模型</h4>' +
+      '<ul>' +
+      '<li>右下工具栏「牌库模型」打开逐节点牌区快照。初始节点显示所有常规法术在牌库中的状态；始终施放来源单独列出。左侧按发生顺序列出预载树节点和阶段，并可用关键字、法术名或英文 ID 筛选；点选任意项会在右侧刷新牌库、手牌、弃牌堆三栏，保留卡牌顺序与当前剩余次数。</li>' +
+      '<li>节点快照取该节点刚进入预载树时的状态（子节点尚未展开）；魔杖刷新节点显示其执行后的牌区状态。每次施法另有两个阶段快照：预载完成（弃牌前）与弃牌后。节点/阶段快照由模拟引擎直接记录，不是界面反推。</li>' +
+      '<li>始终施放不占牌库；每次施法以副本进入手牌，正常弃牌时销毁且不消耗次数。第一次刷新环会把手牌、牌库与弃牌堆的牌按法术槽位顺序重装回牌库（乱序杖会再次洗牌）；刷新前的牌因此不会进入正常弃牌次数结算。</li>' +
+      '</ul>' +
       '</div>';
     el.modalFoot.innerHTML = '<button class="btn ghost" data-modal-close="1">知道了</button>';
     el.modalBackdrop.classList.remove("hidden");
@@ -1964,6 +2259,8 @@
 
   function closeModal() {
     el.modalBackdrop.classList.add("hidden");
+    el.modal.classList.remove("deck-model-modal");
+    state.deckModal.open = false;
     state.modalSpellId = null;
     state.modalSource = null;
     hideTooltip();
@@ -1974,6 +2271,12 @@
       if (e.target === el.modalBackdrop) closeModal();
     });
     el.modalClose.addEventListener("click", closeModal);
+    el.modalBody.addEventListener("click", function (e) {
+      var btn = e.target.closest ? e.target.closest(".dm-node") : null;
+      if (!btn) return;
+      selectDeckModalEvent(Number(btn.dataset.deckIdx));
+    });
+    el.modalBody.addEventListener("input", handleDeckModalInput);
     el.modalFoot.addEventListener("click", function (e) {
       var action = e.target.closest ? e.target.closest("[data-modal-action]") : null;
       if (action) {
@@ -2639,6 +2942,7 @@
       scheduleUpdate();
       showToast("已重掷种子：" + state.seed);
     });
+    if (el.btnDeckModel) el.btnDeckModel.addEventListener("click", openDeckModelModal);
   }
 
   function bindGlobal() {
@@ -2769,6 +3073,7 @@
       toggleNames: $("toggle-names"),
       seedInput: $("seed-input"),
       btnReroll: $("btn-reroll"),
+      btnDeckModel: $("btn-deck-model"),
       flowLegend: document.querySelector(".flow-legend"),
       tooltip: $("tooltip"),
       toast: $("toast"),
@@ -2821,7 +3126,8 @@
       closeWandbook: closeWandbook,
       selectWandBuild: selectWandBuild,
       undoLastBuildLoad: undoLastBuildLoad,
-      openDpsModal: openDpsModal
+      openDpsModal: openDpsModal,
+      openDeckModelModal: openDeckModelModal
     };
     window.addEventListener("load", function () {
       setTimeout(function () { if (state.autoFit) fitView(); }, 250);

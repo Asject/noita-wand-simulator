@@ -167,7 +167,8 @@
       id: s.id,
       spell: s,
       usesRemaining: uses,
-      originalUses: (typeof s.uses === "number") ? s.uses : null
+      originalUses: (typeof s.uses === "number") ? s.uses : null,
+      isAlwaysCopy: false
     };
   }
 
@@ -270,6 +271,9 @@
         castCardsRemoved: 0,
         cardsRemovedTotal: 0,
         resetSeen: false,
+        resetCount: 0,
+        wrapBlocked: false,
+        forceStopDraws: false,
         wrapThisCast: false,
         wrapsThisCast: 0,
         wrapped: false,
@@ -278,20 +282,76 @@
         initialOrder: [],
         castBlocks: [],
         alwaysCastNodes: [],
+        zoneEvents: [],
         root: null
       };
     }
 
     state = makeState();
-    var initialCards = deckIds.map(function (id) {
+
+    function snapshotCard(card) {
+      return {
+        uid: card.uid,
+        id: card.id,
+        uses: card.usesRemaining,
+        originalUses: card.originalUses,
+        alwaysCopy: !!card.isAlwaysCopy
+      };
+    }
+
+    function snapshotZones() {
+      return {
+        deck: state.deck.map(snapshotCard),
+        hand: state.hand.map(snapshotCard),
+        discard: state.discard.map(snapshotCard)
+      };
+    }
+
+    function recordNodeSnapshot(node) {
+      if (!node) return;
+      var snap = snapshotZones();
+      node.zoneState = snap;
+      node.zoneEventIndex = state.zoneEvents.length;
+      state.zoneEvents.push({
+        type: "node",
+        nid: node.nid,
+        kind: node.kind,
+        depth: node.depth,
+        snapshot: snap
+      });
+    }
+
+    function updateNodeSnapshot(node) {
+      if (!node) return;
+      var snap = snapshotZones();
+      node.zoneState = snap;
+      if (typeof node.zoneEventIndex === "number" && state.zoneEvents[node.zoneEventIndex]) {
+        state.zoneEvents[node.zoneEventIndex].snapshot = snap;
+      }
+    }
+
+    function recordPhaseSnapshot(castNode, phase, snap) {
+      state.zoneEvents.push({
+        type: "phase",
+        phase: phase,
+        castIndex: castNode.index,
+        depth: (castNode.depth || 0) + 1,
+        snapshot: snap
+      });
+    }
+
+    var initialCards = deckIds.map(function (id, index) {
       var c = makeCard(SPELL_BY_ID[id], nextCardUid++, useOverrides);
+      c.slotIndex = index;
       return c;
     });
     if (shuffle) shuffleInPlace(initialCards, rng);
     state.deck = initialCards;
     state.initialOrder = initialCards.map(function (c) { return c.id; });
     state.alwaysCards = alwaysIds.map(function (id) {
-      return makeCard(SPELL_BY_ID[id], nextCardUid++, useOverrides);
+      var c = makeCard(SPELL_BY_ID[id], nextCardUid++, useOverrides);
+      c.slotIndex = 0;
+      return c;
     });
 
     function markTruncated(reason) {
@@ -433,6 +493,7 @@
         block.cards.push(node);
       }
       if (state.castCost === 0) state.castCost = 0;
+      recordNodeSnapshot(node);
       return node;
     }
 
@@ -473,19 +534,22 @@
       };
       if (parent) parent.children.push(node);
       state.nodeCount++;
+      recordNodeSnapshot(node);
       return node;
     }
 
     function ensureDeck() {
       if (state.deck.length > 0) return true;
+      if (state.wrapBlocked) return false;
       if (state.discard.length === 0) return false;
       if (state.wrapsThisCast >= CONFIG.maxWrapsPerCast) {
         markTruncated("回绕次数超过模拟上限（" + CONFIG.maxWrapsPerCast + "）");
         return false;
       }
+      // 回绕只是把弃牌堆按顺序移回牌库；乱序洗牌发生在装填/充能完成时，
+      // 不会因为一次普通的抽牌回绕而重新洗牌。
       var refill = state.discard;
       state.discard = [];
-      if (shuffle) shuffleInPlace(refill, rng);
       state.deck = refill;
       state.wrapsThisCast++;
       state.wrapThisCast = true;
@@ -533,7 +597,6 @@
       }
 
       var usesBefore = card.usesRemaining;
-      if (card.usesRemaining !== null) card.usesRemaining--;
       if (!opts.freeMana) {
         state.mana -= (Number(spell.mana) || 0);
         state.minMana = Math.min(state.minMana, state.mana);
@@ -548,6 +611,7 @@
         freeMana: !!opts.freeMana
       });
       if (!node) return null;
+      card._drawNode = node;
       node.usesBefore = usesBefore;
       node.usesAfter = card.usesRemaining;
       if (!node.suppressOwnDraw) populateNode(node, block, { isCopy: false });
@@ -558,7 +622,7 @@
       opts = opts || {};
       var label = 1;
       var guard = 0;
-      while (budget > 0 && !state.stop && !state.resetSeen) {
+      while (budget > 0 && !state.stop && !state.forceStopDraws) {
         if (state.nodeCount >= CONFIG.maxNodes) {
           markTruncated("节点数量达到上限（" + CONFIG.maxNodes + "）");
           break;
@@ -577,6 +641,74 @@
         label++;
       }
       return label - 1;
+    }
+
+    /**
+     * 一次施法结束时的常规弃牌与使用次数结算。
+     * Wiki 口径：被抽取的法术不是一抽到就扣次数，而是在本次施法的弃牌阶段
+     * 尝试结算。实用/其他类型总会尝试结算；其他类型只有在本次手牌中出现过
+     * 投射物、静态投射物或材料法术时才会结算。始终施放副本直接销毁；刚用尽
+     * 次数而从手牌变为 0 次的副本也不会进入弃牌堆。
+     */
+    function settleHandAtEndOfCast() {
+      var hasCore = false;
+      state.hand.forEach(function (card) {
+        var t = card.spell && card.spell.type;
+        if (t === "投射物" || t === "静态投射物" || t === "材料") hasCore = true;
+      });
+      var kept = [];
+      state.hand.forEach(function (card) {
+        var spell = card.spell;
+        if (card.isAlwaysCopy) {
+          // 始终施放的复制品：直接抹消，不结算次数、不进弃牌堆。
+          return;
+        }
+        if (card.usesRemaining !== null && card.usesRemaining > 0) {
+          var spends = (spell.type === "实用" || spell.type === "其他" || hasCore);
+          if (spends) card.usesRemaining -= 1;
+        }
+        // 树节点上的使用次数徽章展示这次施法结算后的剩余次数（与实际弃牌一致）。
+        if (card._drawNode) card._drawNode.usesAfter = card.usesRemaining;
+        if (card.usesRemaining !== null && card.usesRemaining <= 0) {
+          // 刚耗尽的手牌被抹消，不进入弃牌堆。
+          return;
+        }
+        kept.push(card);
+      });
+      if (kept.length) Array.prototype.push.apply(state.discard, kept);
+      state.hand = [];
+    }
+
+    /**
+     * 魔杖刷新（刷新环）的牌区转移。
+     * 第一次刷新：把手牌、牌库（以及已有弃牌堆）中的牌重新装填回牌库；
+     * 若本次施法还有剩余抽取数，会继续从新牌库抽取。
+     * 第二次刷新：只移入弃牌堆而不重新装填，并强制结束本次预载。
+     * 刷新后的牌库恢复为法术槽位顺序（乱序杖还会重新洗牌）。
+     */
+    function performWandRefresh(count) {
+      var combined = state.discard.concat(state.hand, state.deck);
+      state.discard = [];
+      state.hand = [];
+      state.deck = [];
+      combined.forEach(function (card) {
+        // 被刷新环放回牌库的始终施放副本从此成为普通法术牌。
+        if (card.isAlwaysCopy) card.isAlwaysCopy = false;
+      });
+      if (count === 1) {
+        combined.sort(function (a, b) {
+          var ai = (typeof a.slotIndex === "number") ? a.slotIndex : 1e9;
+          var bi = (typeof b.slotIndex === "number") ? b.slotIndex : 1e9;
+          return ai - bi;
+        });
+        if (shuffle) shuffleInPlace(combined, rng);
+        state.deck = combined;
+      } else {
+        state.discard = combined;
+        state.forceStopDraws = true;
+      }
+      state.wrapBlocked = true;
+      state.resetSeen = true;
     }
 
     function visibleBudget(node, budget) {
@@ -899,7 +1031,7 @@
       // 穷尽施法：施放牌库中剩余的所有法术。
       var label = 1;
       var safety = 0;
-      while (state.deck.length > 0 && !state.stop && !state.resetSeen) {
+      while (state.deck.length > 0 && !state.stop && !state.forceStopDraws) {
         if (state.nodeCount >= CONFIG.maxNodes) {
           markTruncated("节点数量达到上限（" + CONFIG.maxNodes + "）");
           break;
@@ -959,9 +1091,13 @@
       }
       var cls = node.cls;
       if (cls.isReset) {
-        state.resetSeen = true;
+        state.resetCount++;
+        performWandRefresh(state.resetCount);
         node.isSimplified = true;
-        node.note = "魔杖刷新：本轮提前结束并跳过充能（简化）";
+        node.note = state.resetCount === 1
+          ? "魔杖刷新：按槽位顺序重装牌库，剩余抽取会继续从新牌库抽取；本模拟器在本次施法后结束本轮（后续连续施法/充能仍为简化）"
+          : "本施法第二次魔杖刷新：移入弃牌堆、不再回绕，并强制结束预载（简化）";
+        updateNodeSnapshot(node);
         return;
       }
       if (cls.isBurstX) {
@@ -1009,7 +1145,14 @@
       if (state.stop) return null;
       if (!canAddNode()) return null;
       var spell = card.spell;
-      var node = createSpellNode(card, castNode, block, "always", "始终", {
+      // 始终施放会复制一份法术、加入手牌，再执行这个副本；副本在弃牌时销毁，
+      // 不会进入弃牌堆，也不会消耗使用次数。来源牌保持在始终施放槽中。
+      var copyCard = makeCard(spell, nextCardUid++, useOverrides);
+      copyCard.isAlwaysCopy = true;
+      copyCard.originalUses = card.originalUses;
+      copyCard.slotIndex = 0;
+      state.hand.push(copyCard);
+      var node = createSpellNode(copyCard, castNode, block, "always", "始终", {
         isCopy: false,
         isAlways: true,
         suppressOwnDraw: false
@@ -1053,16 +1196,20 @@
       state.wrapThisCast = false;
       state.wrapsThisCast = 0;
       state.resetSeen = false;
+      state.resetCount = 0;
+      state.wrapBlocked = false;
+      state.forceStopDraws = false;
       state.skipAttemptsCast = 0;
+      recordNodeSnapshot(castNode);
 
       // 始终施放阶段：每根法杖最多 4 个，按槽位顺序从左到右。
       for (var i = 0; i < state.alwaysCards.length; i++) {
-        if (state.stop || state.resetSeen) break;
+        if (state.stop || state.forceStopDraws) break;
         executeAlwaysCard(state.alwaysCards[i], castNode, block);
       }
 
       // 法杖自身的“法术数/施放”相当于隐藏多重施放。
-      if (!state.stop && !state.resetSeen) {
+      if (!state.stop && !state.forceStopDraws) {
         drawChildren(castNode, block, spellsPerCast, "draw", {});
       }
 
@@ -1089,11 +1236,16 @@
       castNode.resetSeen = state.resetSeen;
       castNode.wrapped = state.wrapThisCast;
 
-      // 手牌进入弃牌堆。
-      if (state.hand.length) {
-        Array.prototype.push.apply(state.discard, state.hand);
-        state.hand = [];
-      }
+      // 预载完成（弃牌前）与弃牌结算后的两个阶段快照。
+      var preDiscardSnap = snapshotZones();
+      castNode.zoneAfterPreload = preDiscardSnap;
+      recordPhaseSnapshot(castNode, "preload-end", preDiscardSnap);
+
+      settleHandAtEndOfCast();
+      var postDiscardSnap = snapshotZones();
+      castNode.zoneAfterDiscard = postDiscardSnap;
+      recordPhaseSnapshot(castNode, "discard-end", postDiscardSnap);
+
       casts.push(castNode);
       state.castCount = casts.length;
       return castNode;
@@ -1101,6 +1253,7 @@
 
     // --- run ---
     makeRoot();
+    recordNodeSnapshot(rootNode);
     if (state.deck.length === 0) {
       // 没有可施放的牌；仍然返回结果。
     } else {
@@ -1165,6 +1318,11 @@
         spread: baseSpread
       },
       initialOrder: state.initialOrder,
+      deckModel: {
+        initial: rootNode && rootNode.zoneState ? rootNode.zoneState : snapshotZones(),
+        always: state.alwaysCards.map(snapshotCard),
+        events: state.zoneEvents
+      },
       effective: {
         castDelayFrames: firstCast ? firstCast.delayFrames : null,
         castDelaySeconds: firstCast ? firstCast.delayFrames / 60 : null,
